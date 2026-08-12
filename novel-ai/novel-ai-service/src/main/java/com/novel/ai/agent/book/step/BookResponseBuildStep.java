@@ -4,7 +4,7 @@ import com.novel.ai.agent.book.BookAuditContext;
 import com.novel.ai.agent.core.AuditStep;
 import com.novel.ai.agent.core.StepResult;
 import com.novel.ai.agent.support.AuditDecisionResolver;
-import com.novel.book.dto.resp.BookAuditRespDto;
+import com.novel.ai.audit.dto.BookAuditRespDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 

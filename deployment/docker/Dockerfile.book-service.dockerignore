@@ -1,0 +1,5 @@
+**
+!novel-book/
+!novel-book/novel-book-service/
+!novel-book/novel-book-service/target/
+!novel-book/novel-book-service/target/*.jar

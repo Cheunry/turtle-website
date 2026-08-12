@@ -1,7 +1,7 @@
 package com.novel.ai.agent.book;
 
 import com.novel.ai.agent.core.AuditErrorClassifier;
-import com.novel.book.dto.req.BookAuditReqDto;
+import com.novel.ai.audit.dto.BookAuditReqDto;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.retry.NonTransientAiException;
 

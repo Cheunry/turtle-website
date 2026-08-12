@@ -6,11 +6,13 @@ import com.novel.book.dao.entity.BookInfo;
 import com.novel.book.dao.entity.ContentAudit;
 import com.novel.book.dao.mapper.BookInfoMapper;
 import com.novel.book.dao.mapper.ContentAuditMapper;
-import com.novel.book.dto.mq.BookAuditRequestMqDto;
 import com.novel.book.dto.mq.BookSubmitMqDto;
 import com.novel.common.constant.AmqpConsts;
 import com.novel.common.constant.CacheConsts;
 import com.novel.common.constant.DatabaseConsts;
+import com.novel.ai.contract.event.ContentAuditRequestedV1;
+import com.novel.common.event.EventEnvelope;
+import com.novel.config.event.OutboxService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
@@ -42,7 +44,7 @@ public class BookSubmitListener implements RocketMQListener<BookSubmitMqDto> {
     private final BookInfoMapper bookInfoMapper;
     private final ContentAuditMapper contentAuditMapper;
     private final StringRedisTemplate stringRedisTemplate;
-    private final BookRocketMqTxPublisher bookRocketMqTxPublisher;
+    private final OutboxService outboxService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -61,7 +63,7 @@ public class BookSubmitListener implements RocketMQListener<BookSubmitMqDto> {
         } catch (Exception e) {
             log.error("处理书籍提交MQ消息失败，bookId: {}, operationType: {}", 
                     submitDto.getBookId(), submitDto.getOperationType(), e);
-            // 不抛出异常，避免MQ消息重复消费
+            throw new IllegalStateException("book submit consumer transaction failed", e);
         }
     }
 
@@ -259,20 +261,15 @@ public class BookSubmitListener implements RocketMQListener<BookSubmitMqDto> {
         Integer version = bookInfo.getVersion() != null ? bookInfo.getVersion() : 0;
         String taskId = generateTaskId(bookInfo.getId(), version);
         
-        BookAuditRequestMqDto auditRequest = BookAuditRequestMqDto.builder()
-                .taskId(taskId)
-                .bookId(bookInfo.getId())
-                .bookName(bookInfo.getBookName())
-                .bookDesc(bookInfo.getBookDesc())
-                .categoryId(bookInfo.getCategoryId())
-                .categoryName(bookInfo.getCategoryName())
-                .authorId(bookInfo.getAuthorId())
-                .version(version)
-                .build();
+        ContentAuditRequestedV1 auditRequest = new ContentAuditRequestedV1(taskId, "BOOK",
+                bookInfo.getId(), bookInfo.getId(), bookInfo.getAuthorId(), bookInfo.getBookName(),
+                bookInfo.getBookDesc(), bookInfo.getCategoryId(), bookInfo.getCategoryName(), null, version.longValue());
 
         String destination = AmqpConsts.BookAuditRequestMq.TOPIC + ":"
                 + AmqpConsts.BookAuditRequestMq.TAG_AUDIT_BOOK_REQUEST;
-        bookRocketMqTxPublisher.sendAfterLocalDbCommit(destination, auditRequest);
+        outboxService.append(destination, EventEnvelope.create(ContentAuditRequestedV1.TYPE,
+                "novel-book-service", "Book", String.valueOf(bookInfo.getId()), version.longValue(),
+                null, auditRequest));
         log.info("书籍[{}]审核请求已注册事务投递，taskId: {}", bookInfo.getId(), taskId);
     }
 

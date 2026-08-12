@@ -1,8 +1,12 @@
 package com.novel.user.mq;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.novel.book.dto.mq.BookChapterUpdateDto;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.novel.book.contract.event.ChapterPublishedV1;
 import com.novel.common.constant.AmqpConsts;
+import com.novel.common.event.EventEnvelope;
+import com.novel.config.event.InboxService;
 import com.novel.common.constant.DatabaseConsts;
 import com.novel.user.dao.entity.MessageContent;
 import com.novel.user.dao.entity.MessageReceive;
@@ -27,21 +31,35 @@ import java.util.List;
 @Slf4j
 @Component
 @RequiredArgsConstructor
-@RocketMQMessageListener(topic = AmqpConsts.BookChangeMq.TOPIC, consumerGroup = "group-book-update-notification", selectorExpression = AmqpConsts.BookChangeMq.TAG_CHAPTER_UPDATE)
-public class BookChangeMqListener implements RocketMQListener<BookChapterUpdateDto> {
+@RocketMQMessageListener(topic = AmqpConsts.BookChangeMq.TOPIC,
+        consumerGroup = AmqpConsts.BookChangeMq.CONSUMER_GROUP_CHAPTER_NOTIFICATION,
+        selectorExpression = AmqpConsts.BookChangeMq.TAG_CHAPTER_PUBLISHED_V1)
+public class BookChangeMqListener implements RocketMQListener<String> {
 
     private final UserBookshelfMapper userBookshelfMapper;
     private final MessageContentMapper messageContentMapper;
     private final MessageReceiveMapper messageReceiveMapper;
+    private final ObjectMapper objectMapper;
+    private final InboxService inboxService;
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
-    public void onMessage(BookChapterUpdateDto dto) {
-        log.info("收到书籍更新消息: {}", dto);
+    public void onMessage(String message) {
+        try {
+            EventEnvelope<ChapterPublishedV1> envelope = objectMapper.readValue(message,
+                    new TypeReference<EventEnvelope<ChapterPublishedV1>>() {});
+            inboxService.consumeOnce(AmqpConsts.BookChangeMq.CONSUMER_GROUP_CHAPTER_NOTIFICATION,
+                    envelope.eventId().toString(), envelope.eventType(), () -> notifySubscribers(envelope.payload()));
+        } catch (Exception e) {
+            throw new IllegalStateException("chapter notification failed", e);
+        }
+    }
+
+    private void notifySubscribers(ChapterPublishedV1 dto) {
+        log.info("收到章节发布事件: {}", dto);
 
         // 1. 查询订阅了该书的所有用户
         LambdaQueryWrapper<UserBookshelf> queryWrapper = new LambdaQueryWrapper<>();
-        queryWrapper.eq(UserBookshelf::getBookId, dto.getBookId())
+        queryWrapper.eq(UserBookshelf::getBookId, dto.bookId())
                     .select(UserBookshelf::getUserId);
         
         List<UserBookshelf> subscriptions = userBookshelfMapper.selectList(queryWrapper);
@@ -52,11 +70,11 @@ public class BookChangeMqListener implements RocketMQListener<BookChapterUpdateD
         // 2. 创建消息内容
         MessageContent content = new MessageContent();
         content.setTitle("书籍更新提醒");
-        content.setContent(String.format("您订阅的小说《%s》更新了新章节：%s，快去看看吧！", dto.getBookName(), dto.getChapterName()));
+        content.setContent(String.format("您订阅的小说《%s》更新了新章节：%s，快去看看吧！", dto.bookName(), dto.chapterName()));
         content.setType(DatabaseConsts.MessageContentTable.MESSAGE_TYPE_SUBSCRIBE_UPDATE); // 订阅更新/作品更新
         // 前端路由地址
-        content.setLink("/book/" + dto.getBookId() + "/" + dto.getChapterNum()); 
-        content.setBusId(dto.getBookId());
+        content.setLink("/book/" + dto.bookId() + "/" + dto.chapterNum());
+        content.setBusId(dto.bookId());
         content.setBusType("book");
         content.setSenderType(DatabaseConsts.MessageContentTable.SENDER_TYPE_SYSTEM); // 系统发送
         content.setCreateTime(LocalDateTime.now());
@@ -79,4 +97,3 @@ public class BookChangeMqListener implements RocketMQListener<BookChapterUpdateD
         log.info("书籍更新通知发送完成，涉及用户数: {}", subscriptions.size());
     }
 }
-

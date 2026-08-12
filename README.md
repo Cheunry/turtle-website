@@ -30,8 +30,7 @@ turtle-website
 ├── novel-book                  # 书籍与章节服务
 ├── novel-search                # 搜索服务（ES + 向量检索）
 ├── novel-ai                    # AI能力服务（审核/生成相关）
-├── docker-compose.prod.yml     # 生产编排
-├── deploy.sh                   # 一键部署脚本
+├── deployment/docker          # Dockerfile、生产编排与构建部署脚本
 ├── docs                        # 当前主文档目录（总览 + 快速上手 + 部署 + 排障）
 └── doc                         # 历史沉淀文档（专题深度材料）
 ```
@@ -45,13 +44,13 @@ turtle-website
 
 ```bash
 # 部署前端 + 后端（默认）
-./deploy.sh
+./deployment/docker/deploy.sh
 
 # 只部署后端
-./deploy.sh --backend
+./deployment/docker/deploy.sh --backend
 
 # 只部署前端
-./deploy.sh --frontend
+./deployment/docker/deploy.sh --frontend
 ```
 
 ## 5. 文档导航

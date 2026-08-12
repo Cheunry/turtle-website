@@ -57,13 +57,6 @@ public interface BookSearchService {
     RestResp<List<BookEsRespDto>> listNextEsBooks(Long maxBookId);
 
     /**
-     * 根据 ID 获取 ES 书籍数据
-     * @param bookId 书籍ID
-     * @return Elasticsearch 存储小说 DTO
-     */
-    RestResp<BookEsRespDto> getEsBookById(Long bookId);
-
-    /**
      * 小说点击榜（排行榜页表格，无封面简介）
      */
     RestResp<List<BookRankTableRespDto>> listVisitRankBooks();

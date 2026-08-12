@@ -1,7 +1,7 @@
 package com.novel.search.feign;
 
 import com.novel.book.dto.resp.BookEsRespDto;
-import com.novel.book.feign.BookFeign;
+import com.novel.book.feign.BookRepairClient;
 import com.novel.common.constant.ErrorCodeEnum;
 import com.novel.common.resp.RestResp;
 import lombok.RequiredArgsConstructor;
@@ -16,7 +16,7 @@ import java.util.Objects;
 @RequiredArgsConstructor
 public class BookFeignManager {
 
-    private final BookFeign bookFeign;
+    private final BookRepairClient bookRepairClient;
 
     /**
      * 以安全的方式从远程服务获取下一批需要同步到 ES 的书籍数据。
@@ -26,7 +26,7 @@ public class BookFeignManager {
      */
     public List<BookEsRespDto> listEsBooks(Long maxBookId) {
 
-        RestResp<List<BookEsRespDto>> listRestResp = bookFeign.listNextEsBooks(maxBookId);
+        RestResp<List<BookEsRespDto>> listRestResp = bookRepairClient.listNextIndexSnapshots(maxBookId, 500);
 
         if(Objects.equals(ErrorCodeEnum.OK.getCode(), listRestResp.getCode())) {
             return listRestResp.getData();
@@ -34,24 +34,6 @@ public class BookFeignManager {
         //  打印异常原因
         log.warn("Feign 调用失败或返回非 OK 状态: {}", listRestResp.getMessage());
         return new ArrayList<>(0);
-    }
-
-    /**
-     * 根据 ID 获取 ES 书籍数据
-     */
-    public BookEsRespDto getEsBookById(Long bookId) {
-        RestResp<BookEsRespDto> resp = bookFeign.getEsBookById(bookId);
-        if (Objects.equals(ErrorCodeEnum.OK.getCode(), resp.getCode())) {
-            BookEsRespDto data = resp.getData();
-            if (data == null) {
-                log.warn(">>> [Feign] getEsBookById 返回 OK 但数据为 null，bookId={}，可能原因：1)书籍不存在 2)书籍未审核通过", bookId);
-            }
-            return data;
-        }
-        // 打印异常原因
-        log.warn(">>> [Feign] getEsBookById 调用失败或返回非 OK 状态，bookId={}，Code={}，Msg={}", 
-                bookId, resp.getCode(), resp.getMessage());
-        return null;
     }
 
 }

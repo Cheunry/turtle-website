@@ -6,6 +6,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
 import org.springframework.cloud.openfeign.EnableFeignClients;
+import com.novel.user.feign.UserIdentityClient;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 
@@ -13,7 +14,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @MapperScan("com.novel.book.dao.mapper")
 @EnableCaching
 @EnableDiscoveryClient
-@EnableFeignClients(basePackages = {"com.novel.user.feign", "com.novel.ai.feign"})
+@EnableFeignClients(clients = UserIdentityClient.class)
 @EnableScheduling
 public class NovelBookApplication {
 

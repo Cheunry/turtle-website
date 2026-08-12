@@ -1,6 +1,5 @@
 package com.novel.user.controller.front;
 
-import com.novel.book.dto.req.BookCommentReqDto;
 import com.novel.common.auth.UserHolder;
 import com.novel.common.constant.ApiRouterConsts;
 import com.novel.common.constant.DatabaseConsts;
@@ -12,7 +11,6 @@ import com.novel.user.dto.req.UserInfoUptReqDto;
 import com.novel.user.dto.req.UserLoginReqDto;
 import com.novel.user.dto.req.UserRegisterReqDto;
 import com.novel.user.dto.resp.*;
-import com.novel.user.feign.BookFeignManager;
 import com.novel.user.service.MessageService;
 import com.novel.user.service.UserService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -40,7 +38,6 @@ public class UserController {
 
     private final UserService userService;
     private final MessageService messageService;
-    private final BookFeignManager bookFeignManager;
 
     /* ***********************用户服务基础接口************************* */
 
@@ -122,37 +119,6 @@ public class UserController {
     public RestResp<Void> deleteBookshelf(@Parameter(description = "小说ID") @RequestParam("bookId") Long bookId) {
         return userService.deleteBookshelf(UserHolder.getUserId(), bookId);
     }
-
-    /* ************************评论相关接口************************* */
-
-    @Operation(summary = "发表评论接口")
-    @PostMapping("comment")
-    public RestResp<Void> comment(@Valid @RequestBody BookCommentReqDto dto) {
-        dto.setUserId(UserHolder.getUserId());
-        return bookFeignManager.publishComment(dto);
-    }
-
-    @Operation(summary = "修改评论接口")
-    @PutMapping("comment/{id}")
-    public RestResp<Void> updateComment(@Parameter(description = "评论ID") @PathVariable Long id,
-                                        String content) {
-        BookCommentReqDto dto = new BookCommentReqDto();
-        dto.setUserId(UserHolder.getUserId());
-        dto.setCommentId(id);
-        dto.setCommentContent(content);
-        return bookFeignManager.updateComment(dto);
-    }
-
-    @Operation(summary = "删除评论接口")
-    @DeleteMapping("comment/{id}")
-    public RestResp<Void> deleteComment(@Parameter(description = "评论ID") @PathVariable Long id) {
-        BookCommentReqDto dto = new BookCommentReqDto();
-        dto.setUserId(UserHolder.getUserId());
-        dto.setCommentId(id);
-        return bookFeignManager.deleteComment(dto);
-    }
-    
-
 
     /* ************************消息相关接口************************* */
 

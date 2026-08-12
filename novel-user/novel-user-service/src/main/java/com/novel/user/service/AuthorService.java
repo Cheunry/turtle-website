@@ -8,10 +8,7 @@ import com.novel.user.dto.req.AuthorRegisterReqDto;
 import com.novel.user.dto.req.CoverGenerationFailedReqDto;
 import com.novel.user.dto.req.MessagePageReqDto;
 import com.novel.user.dto.resp.MessageRespDto;
-import com.novel.book.dto.req.*;
-import com.novel.book.dto.resp.BookChapterRespDto;
-import com.novel.book.dto.resp.BookInfoRespDto;
-import com.novel.common.req.PageReqDto;
+import com.novel.ai.dto.req.BookCoverReqDto;
 import com.novel.common.resp.PageRespDto;
 import com.novel.common.resp.RestResp;
 import org.springframework.stereotype.Service;
@@ -43,56 +40,6 @@ public interface AuthorService {
      * AI 封面生图失败回调补偿入口。
      */
     RestResp<Void> handleCoverGenerationFailed(CoverGenerationFailedReqDto dto);
-
-    /**
-     * 发布书籍（异步化版本：发送MQ后立即返回）
-     */
-    RestResp<Void> publishBook(Long authorId, String penName, BookAddReqDto dto, Boolean auditEnable);
-
-    /**
-     * 更新书籍（异步化版本：发送MQ后立即返回）
-     */
-    RestResp<Void> updateBook(Long authorId, Long bookId, BookUptReqDto dto, Boolean auditEnable);
-
-    /**
-     * 删除书籍
-     */
-    RestResp<Void> deleteBook(Long bookId);
-
-    /**
-     * 发布章节（异步化版本：发送MQ后立即返回）
-     */
-    RestResp<Void> publishBookChapter(Long authorId, Long bookId, ChapterAddReqDto dto, Boolean auditEnable);
-
-    /**
-     * 更新章节（异步化版本：发送MQ后立即返回）
-     */
-    RestResp<Void> updateBookChapter(Long authorId, Long bookId, Integer chapterNum, ChapterUptReqDto dto, Boolean auditEnable);
-
-    /**
-     * 删除章节
-     */
-    RestResp<Void> deleteBookChapter(Long bookId, Integer chapterNum);
-
-    /**
-     * 获取作者书籍列表
-     */
-    RestResp<PageRespDto<BookInfoRespDto>> listBooks(Long authorId, BookPageReqDto dto);
-
-    /**
-     * 获取章节列表
-     */
-    RestResp<PageRespDto<BookChapterRespDto>> listBookChapters(Long authorId, Long bookId, PageReqDto dto);
-
-    /**
-     * 获取单个章节详情
-     */
-    RestResp<BookChapterRespDto> getBookChapter(Long bookId, Integer chapterNum);
-
-    /**
-     * 获取书籍详情（用于编辑）
-     */
-    RestResp<BookInfoRespDto> getBookById(Long bookId);
 
     /**
      * 获取作家消息列表

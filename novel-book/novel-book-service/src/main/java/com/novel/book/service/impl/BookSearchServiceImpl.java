@@ -15,6 +15,7 @@ import com.novel.common.constant.DatabaseConsts;
 import com.novel.common.util.RankBookDescUtils;
 import com.novel.common.resp.RestResp;
 import com.novel.book.service.BookSearchService;
+import com.novel.book.mq.BookSearchDocumentEventPublisher;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -57,6 +58,7 @@ public class BookSearchServiceImpl implements BookSearchService {
     private final HomeBookMapper homeBookMapper;
     private final StringRedisTemplate stringRedisTemplate;
     private final RocketMQTemplate rocketMQTemplate;
+    private final BookSearchDocumentEventPublisher searchDocumentEventPublisher;
     private final BookExistBloomService bookExistBloomService;
 
     private final BookCategoryMapper bookCategoryMapper;
@@ -347,7 +349,7 @@ public class BookSearchServiceImpl implements BookSearchService {
 
     private void sendUpdateMq(Long bookId) {
         try {
-            rocketMQTemplate.convertAndSend(AmqpConsts.BookChangeMq.TOPIC + ":" + AmqpConsts.BookChangeMq.TAG_UPDATE, bookId);
+            searchDocumentEventPublisher.publishUpsertAfterCommit(bookId);
         } catch (Exception ex) {
             log.error("MQ 发送失败，需要人工介入或本地日志补单, bookId={}", bookId);
         }
@@ -516,32 +518,6 @@ public class BookSearchServiceImpl implements BookSearchService {
         );
 
     }
-
-    /**
-     * 根据 ID 获取 ES 书籍数据
-     * @param bookId 书籍ID
-     * @return Elasticsearch 存储小说 DTO
-     */
-    @Override
-    public RestResp<BookEsRespDto> getEsBookById(Long bookId) {
-
-        BookInfo bookInfo = bookInfoMapper.selectById(bookId);
-        // 只有审核通过的书籍才能被索引到ES
-        if (bookInfo == null) {
-            log.warn(">>> [ES] 书籍不存在，bookId={}", bookId);
-            return RestResp.ok(null);
-        }
-        
-        if (bookInfo.getAuditStatus() == null || bookInfo.getAuditStatus() != 1) {
-            log.warn(">>> [ES] 书籍未审核通过，不返回ES数据，bookId={}, auditStatus={}, bookName={}", 
-                    bookId, bookInfo.getAuditStatus(), bookInfo.getBookName());
-            return RestResp.ok(null);
-        }
-
-        log.debug(">>> [ES] 获取书籍ES数据成功，bookId={}, bookName={}", bookId, bookInfo.getBookName());
-        return RestResp.ok(convertToBookEsRespDto(bookInfo));
-    }
-
 
     private static final int RANK_PAGE_LIMIT = 30;
     private static final int RANK_HOME_LIMIT = 10;
@@ -808,7 +784,7 @@ public class BookSearchServiceImpl implements BookSearchService {
      */
     @Override
     @Cacheable(value = CacheConsts.BOOK_CATEGORY_LIST_CACHE_NAME, 
-               cacheManager = CacheConsts.REDIS_CACHE_MANAGER_TYPED,
+               cacheManager = CacheConsts.REDIS_CACHE_MANAGER,
                key = "#workDirection == null ? 'all' : #workDirection.toString()",
                unless = "#result == null || #result.data == null || #result.data.isEmpty()")
     public RestResp<List<BookCategoryRespDto>> listCategory(Integer workDirection) {
@@ -951,4 +927,3 @@ public class BookSearchServiceImpl implements BookSearchService {
     }
 
 }
-

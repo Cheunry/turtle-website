@@ -13,194 +13,321 @@ import co.elastic.clients.elasticsearch.core.search.TotalHits;
 import co.elastic.clients.json.JsonData;
 import com.baomidou.mybatisplus.core.toolkit.CollectionUtils;
 import com.baomidou.mybatisplus.core.toolkit.StringUtils;
-import com.novel.book.dto.req.BookSearchReqDto;
-import com.novel.book.dto.resp.BookEsRespDto;
-import com.novel.book.dto.resp.BookInfoRespDto;
+import com.novel.search.dto.req.BookSearchReqDto;
+import com.novel.search.dto.resp.SearchBookDocument;
+import com.novel.search.dto.resp.SearchBookRespDto;
 import com.novel.common.resp.PageRespDto;
 import com.novel.common.resp.RestResp;
 import com.novel.common.constant.EsConsts;
-import com.novel.search.dto.req.AuditExperienceSearchReqDto;
-import com.novel.search.dto.resp.AuditExperienceSearchRespDto;
+import com.novel.search.config.SearchHybridExecutorConfiguration;
+import com.novel.search.config.SearchHybridProperties;
 import com.novel.search.service.SearchService;
-import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class SearchServiceImpl implements SearchService {
 
     private final ElasticsearchClient esClient;
     private final EmbeddingModel embeddingModel;
+    private final Executor searchHybridExecutor;
+    private final SearchHybridProperties searchHybridProperties;
+
+    public SearchServiceImpl(ElasticsearchClient esClient,
+                             EmbeddingModel embeddingModel,
+                             @Qualifier(SearchHybridExecutorConfiguration.SEARCH_HYBRID_EXECUTOR)
+                             Executor searchHybridExecutor,
+                             SearchHybridProperties searchHybridProperties) {
+        this.esClient = esClient;
+        this.embeddingModel = embeddingModel;
+        this.searchHybridExecutor = searchHybridExecutor;
+        this.searchHybridProperties = searchHybridProperties;
+    }
 
     @SneakyThrows
     @Override
-    public RestResp<PageRespDto<BookInfoRespDto>> searchBooks(BookSearchReqDto condition) {
+    public RestResp<PageRespDto<SearchBookRespDto>> searchBooks(BookSearchReqDto condition) {
 
 
-        // 1. 构建基础过滤条件 (BoolQuery)
-        BoolQuery.Builder boolQueryBuilder = new BoolQuery.Builder();
-        buildSearchCondition(condition, boolQueryBuilder);
-        BoolQuery boolQuery = boolQueryBuilder.build();
+        // 1. 构建结构化过滤条件。KNN 只使用 filterQuery，避免被关键词 BM25 条件限制语义召回。
+        BoolQuery filterQuery = buildFilterCondition(condition);
 
-        // 2. 核心逻辑：判断是 Hybrid Search 还是 普通 Search
-        boolean useHybridSearch = false;
-        if (!StringUtils.isBlank(condition.getKeyword())) {
-            int mode = condition.getSearchMode() == null ? 0 : condition.getSearchMode();
-            if (mode == 1) {
-                // AI 混合搜索 (搜情节)
-                useHybridSearch = true;
-            } else if (mode == 0) {
-                 // 智能自动模式
-                 // 策略：如果关键词长度超过 6 个字，或者包含空格（可能是句子），则认为是搜情节
-                 if (condition.getKeyword().length() > 6 || condition.getKeyword().contains(" ")) {
-                     useHybridSearch = true;
-                 }
-            }
-            // 模式为2 (或其他) 时，强制走文本搜索(false)
+        if (StringUtils.isBlank(condition.getKeyword())) {
+            return executeTextOnlySearch(condition, filterQuery);
         }
 
-        if (useHybridSearch) {
-            try {
-                // --- Hybrid Search 模式（手动合并，不使用 RRF）---
-                // 分别执行 KNN 和 BM25 查询，然后在 Java 端合并结果
-
-                // A. 生成查询向量
-                float[] queryVectorArray = embeddingModel.embed(condition.getKeyword());
-                List<Float> queryVector = new ArrayList<>();
-                for (float v : queryVectorArray) {
-                    queryVector.add(v);
+        // 2. 搜索模式：0-智能检索/混合检索，1-精确检索/BM25，2-情节检索/纯向量
+        int mode = condition.getSearchMode() == null ? 0 : condition.getSearchMode();
+        return switch (mode) {
+            case 0 -> {
+                BoolQuery bm25Query = buildBm25Condition(condition, false);
+                try {
+                    yield executeHybridSearch(condition, filterQuery, bm25Query);
+                } catch (Exception e) {
+                    log.error("向量生成或混合检索失败，降级为普通文本搜索", e);
+                    yield executeTextOnlySearch(condition, bm25Query);
                 }
+            }
+            case 1 -> executeTextOnlySearch(condition, buildBm25Condition(condition, true));
+            case 2 -> {
+                try {
+                    yield executeVectorOnlySearch(condition, filterQuery);
+                } catch (Exception e) {
+                    log.error("纯向量检索失败，降级为精确文本搜索", e);
+                    yield executeTextOnlySearch(condition, buildBm25Condition(condition, true));
+                }
+            }
+            default -> executeTextOnlySearch(condition, buildBm25Condition(condition, false));
+        };
+    }
 
-                // B. 执行 KNN 查询（向量检索）
-                int recallSize = Math.max(condition.getPageSize() * 3, 100); // 召回更多结果用于合并
-                SearchResponse<BookEsRespDto> knnResponse = esClient.search(s -> s
-                    .index(EsConsts.BookIndex.INDEX_NAME)
-                    .knn(knn -> knn
+    /**
+     * 执行情节检索：只走 KNN，filter 中不包含关键词文本条件。
+     */
+    private RestResp<PageRespDto<SearchBookRespDto>> executeVectorOnlySearch(
+            BookSearchReqDto condition, BoolQuery filterQuery) {
+
+        long startTime = System.currentTimeMillis();
+        int from = (condition.getPageNum() - 1) * condition.getPageSize();
+        int recallSize = Math.max(from + condition.getPageSize(), 100);
+        SearchResponse<SearchBookDocument> knnResponse = executeKnnRecallSearch(condition, filterQuery, recallSize);
+        List<Hit<SearchBookDocument>> hits = knnResponse.hits().hits();
+
+        int to = Math.min(from + condition.getPageSize(), hits.size());
+        List<Hit<SearchBookDocument>> pagedHits = from >= hits.size()
+                ? Collections.emptyList()
+                : hits.subList(from, to);
+
+        List<SearchBookRespDto> list = pagedHits.stream()
+                .map(Hit::source)
+                .filter(Objects::nonNull)
+                .map(this::toSearchBookRespDto)
+                .collect(Collectors.toList());
+
+        log.info("SEARCH_METRIC|mode=vector|keywordLength={}|pageNum={}|pageSize={}|recallSize={}|knnHits={}|resultCount={}|totalLatencyMs={}",
+                safeKeywordLength(condition), condition.getPageNum(), condition.getPageSize(), recallSize,
+                hits.size(), list.size(), System.currentTimeMillis() - startTime);
+
+        return RestResp.ok(PageRespDto.of(
+                condition.getPageNum(), condition.getPageSize(), hits.size(), list));
+    }
+
+    /**
+     * 并行执行 KNN 和 BM25 召回，并使用 RRF 融合结果。
+     */
+    private RestResp<PageRespDto<SearchBookRespDto>> executeHybridSearch(
+            BookSearchReqDto condition, BoolQuery filterQuery, BoolQuery bm25Query) {
+
+        long hybridStartTime = System.currentTimeMillis();
+        int recallSize = Math.max(condition.getPageSize() * 3, 100);
+        CompletableFuture<RecallOutcome<SearchBookDocument>> bm25Future;
+        CompletableFuture<RecallOutcome<SearchBookDocument>> knnFuture;
+
+        try {
+            bm25Future = CompletableFuture.supplyAsync(
+                            () -> executeRecall("BM25",
+                                    () -> executeBm25RecallSearch(condition, bm25Query, recallSize)),
+                            searchHybridExecutor)
+                    .completeOnTimeout(
+                            RecallOutcome.timeout("BM25", searchHybridProperties.getBm25TimeoutMillis()),
+                            searchHybridProperties.getBm25TimeoutMillis(),
+                            TimeUnit.MILLISECONDS);
+            knnFuture = CompletableFuture.supplyAsync(
+                            () -> executeRecall("KNN",
+                                    () -> executeKnnRecallSearch(condition, filterQuery, recallSize)),
+                            searchHybridExecutor)
+                    .completeOnTimeout(
+                            RecallOutcome.timeout("KNN", searchHybridProperties.getKnnTimeoutMillis()),
+                            searchHybridProperties.getKnnTimeoutMillis(),
+                            TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            log.warn("混合检索线程池已满，降级为普通文本搜索", e);
+            log.info("SEARCH_METRIC|mode=hybrid|keywordLength={}|pageNum={}|pageSize={}|recallSize={}|fallback=executor_rejected|totalLatencyMs={}",
+                    safeKeywordLength(condition), condition.getPageNum(), condition.getPageSize(), recallSize,
+                    System.currentTimeMillis() - hybridStartTime);
+            return executeTextOnlySearch(condition, bm25Query);
+        }
+
+        RecallOutcome<SearchBookDocument> bm25Outcome = bm25Future.join();
+        RecallOutcome<SearchBookDocument> knnOutcome = knnFuture.join();
+        SearchResponse<SearchBookDocument> bm25Response = bm25Outcome.response();
+        SearchResponse<SearchBookDocument> knnResponse = knnOutcome.response();
+
+        if (bm25Response == null && knnResponse == null) {
+            log.warn("混合检索两路召回均失败，降级为普通文本搜索");
+            log.info("SEARCH_METRIC|mode=hybrid|keywordLength={}|pageNum={}|pageSize={}|recallSize={}|bm25LatencyMs={}|knnLatencyMs={}|bm25Timeout={}|knnTimeout={}|bm25Success=false|knnSuccess=false|fallback=both_failed|totalLatencyMs={}",
+                    safeKeywordLength(condition), condition.getPageNum(), condition.getPageSize(), recallSize,
+                    bm25Outcome.latencyMs(), knnOutcome.latencyMs(), bm25Outcome.timeout(), knnOutcome.timeout(),
+                    System.currentTimeMillis() - hybridStartTime);
+            return executeTextOnlySearch(condition, bm25Query);
+        }
+
+        HybridMergeResult mergeResult = mergeByRrf(condition, knnResponse, bm25Response);
+        log.info("SEARCH_METRIC|mode=hybrid|keywordLength={}|pageNum={}|pageSize={}|recallSize={}|bm25LatencyMs={}|knnLatencyMs={}|bm25Timeout={}|knnTimeout={}|bm25Success={}|knnSuccess={}|bm25Hits={}|knnHits={}|bothCount={}|bm25OnlyCount={}|knnOnlyCount={}|resultCount={}|totalHits={}|rrfRankConstant={}|textWeight={}|vectorWeight={}|fallback=none|totalLatencyMs={}",
+                safeKeywordLength(condition), condition.getPageNum(), condition.getPageSize(), recallSize,
+                bm25Outcome.latencyMs(), knnOutcome.latencyMs(), bm25Outcome.timeout(), knnOutcome.timeout(),
+                bm25Outcome.success(), knnOutcome.success(), mergeResult.bm25Hits(), mergeResult.knnHits(),
+                mergeResult.bothCount(), mergeResult.bm25OnlyCount(), mergeResult.knnOnlyCount(),
+                mergeResult.resultCount(), mergeResult.totalHits(), searchHybridProperties.getRrfRankConstant(),
+                searchHybridProperties.getTextWeight(), searchHybridProperties.getVectorWeight(),
+                System.currentTimeMillis() - hybridStartTime);
+        return mergeResult.response();
+    }
+
+    @SneakyThrows
+    private SearchResponse<SearchBookDocument> executeKnnRecallSearch(
+            BookSearchReqDto condition, BoolQuery filterQuery, int recallSize) {
+        List<Float> queryVector = embedKeyword(condition.getKeyword());
+        return esClient.search(s -> s
+                .index(EsConsts.BookIndex.INDEX_NAME)
+                .knn(knn -> knn
                         .field("embedding")
                         .k(recallSize)
                         .numCandidates(Math.max(recallSize * 2, 200))
                         .queryVector(queryVector)
-                        .filter(f -> f.bool(boolQuery))
-                    )
+                        .filter(f -> f.bool(filterQuery))
+                )
+                .size(recallSize)
+                .source(src -> src.filter(f -> f.includes("*")))
+        , SearchBookDocument.class);
+    }
+
+    @SneakyThrows
+    private SearchResponse<SearchBookDocument> executeBm25RecallSearch(
+            BookSearchReqDto condition, BoolQuery bm25Query, int recallSize) {
+        return esClient.search(s -> {
+            SearchRequest.Builder builder = s.index(EsConsts.BookIndex.INDEX_NAME)
+                    .query(q -> q.bool(bm25Query))
                     .size(recallSize)
-                    .source(src -> src.filter(f -> f.includes("*")))
-                , BookEsRespDto.class);
+                    .highlight(h -> h.fields(EsConsts.BookIndex.FIELD_BOOK_NAME,
+                                    t -> t.preTags("<em style='color:red'>").postTags("</em>"))
+                            .fields(EsConsts.BookIndex.FIELD_AUTHOR_NAME,
+                                    t -> t.preTags("<em style='color:red'>").postTags("</em>")));
+            applySort(condition, builder);
+            return builder;
+        }, SearchBookDocument.class);
+    }
 
-                // C. 执行 BM25 查询（文本检索）
-                SearchResponse<BookEsRespDto> bm25Response = esClient.search(s -> {
-                    SearchRequest.Builder builder = s.index(EsConsts.BookIndex.INDEX_NAME)
-                        .query(q -> q.bool(boolQuery))
-                        .size(recallSize)
-                        .highlight(h -> h.fields(EsConsts.BookIndex.FIELD_BOOK_NAME,
-                                        t -> t.preTags("<em style='color:red'>").postTags("</em>"))
-                                .fields(EsConsts.BookIndex.FIELD_AUTHOR_NAME,
-                                        t -> t.preTags("<em style='color:red'>").postTags("</em>")));
-                    applySort(condition, builder);
-                    return builder;
-                }, BookEsRespDto.class);
-
-                // D. 手动合并结果（使用简单的分数加权）
-                Map<Long, CombinedResult> combinedMap = new HashMap<>();
-                
-                // 处理 KNN 结果（向量相似度分数）
-                List<Hit<BookEsRespDto>> knnHits = knnResponse.hits().hits();
-                for (int i = 0; i < knnHits.size(); i++) {
-                    Hit<BookEsRespDto> hit = knnHits.get(i);
-                    BookEsRespDto book = hit.source();
-                    if (book == null) continue;
-                    
-                    // KNN 分数：使用排名倒数（RRF 的简化版）
-                    double knnScore = 1.0 / (i + 1.0);
-                    CombinedResult result = combinedMap.computeIfAbsent(book.getId(), 
-                        k -> new CombinedResult(book));
-                    result.knnScore = knnScore;
-                }
-
-                // 处理 BM25 结果（文本匹配分数）
-                List<Hit<BookEsRespDto>> bm25Hits = bm25Response.hits().hits();
-                for (int i = 0; i < bm25Hits.size(); i++) {
-                    Hit<BookEsRespDto> hit = bm25Hits.get(i);
-                    BookEsRespDto book = hit.source();
-                    if (book == null) continue;
-                    
-                    // BM25 分数：使用排名倒数
-                    double bm25Score = 1.0 / (i + 1.0);
-                    CombinedResult result = combinedMap.computeIfAbsent(book.getId(), 
-                        k -> new CombinedResult(book));
-                    result.bm25Score = bm25Score;
-                    
-                    // 保存高亮信息（BM25 才有高亮）
-                    if (hit.highlight() != null) {
-                        if (!CollectionUtils.isEmpty(hit.highlight().get(EsConsts.BookIndex.FIELD_BOOK_NAME))) {
-                            result.book.setBookName(hit.highlight().get(EsConsts.BookIndex.FIELD_BOOK_NAME).getFirst());
-                        }
-                        if (!CollectionUtils.isEmpty(hit.highlight().get(EsConsts.BookIndex.FIELD_AUTHOR_NAME))) {
-                            result.book.setAuthorName(hit.highlight().get(EsConsts.BookIndex.FIELD_AUTHOR_NAME).getFirst());
-                        }
-                    }
-                }
-
-                // E. 按综合分数排序（权重：向量 0.6，文本 0.4，可根据效果调整）
-                double vectorWeight = 0.6;
-                double textWeight = 0.4;
-                
-                List<CombinedResult> sortedResults = combinedMap.values().stream()
-                    .peek(r -> r.combinedScore = r.knnScore * vectorWeight + r.bm25Score * textWeight)
-                    .sorted((a, b) -> Double.compare(b.combinedScore, a.combinedScore))
-                    .toList();
-
-                // F. 分页
-                int from = (condition.getPageNum() - 1) * condition.getPageSize();
-                int to = Math.min(from + condition.getPageSize(), sortedResults.size());
-                List<CombinedResult> pagedResults = sortedResults.subList(from, to);
-
-                // G. 转换为 DTO
-                List<BookInfoRespDto> list = pagedResults.stream()
-                    .map(r -> BookInfoRespDto.builder()
-                        .id(r.book.getId())
-                        .bookName(r.book.getBookName())
-                        .categoryName(r.book.getCategoryName())
-                        .authorName(r.book.getAuthorName())
-                        .wordCount(r.book.getWordCount())
-                        .lastChapterName(r.book.getLastChapterName())
-                        .bookStatus(r.book.getBookStatus())
-                        .picUrl(r.book.getPicUrl())
-                        .build())
-                    .collect(Collectors.toList());
-
-                long totalValue = combinedMap.size();
-                
-                return RestResp.ok(
-                    PageRespDto.of(condition.getPageNum(), condition.getPageSize(), totalValue, list));
-
-            } catch (Exception e) {
-                log.error("向量生成或混合检索失败，降级为普通文本搜索", e);
-                // 降级：只使用文本搜索
-                return executeTextOnlySearch(condition, boolQuery);
-            }
-        } else {
-            // --- 普通筛选模式 ---
-            return executeTextOnlySearch(condition, boolQuery);
+    private RecallOutcome<SearchBookDocument> executeRecall(
+            String recallType, Supplier<SearchResponse<SearchBookDocument>> supplier) {
+        long startTime = System.currentTimeMillis();
+        try {
+            SearchResponse<SearchBookDocument> response = supplier.get();
+            return RecallOutcome.success(recallType, response, System.currentTimeMillis() - startTime);
+        } catch (Exception e) {
+            log.warn("{} 召回失败，混合检索将保留另一路结果", recallType, e);
+            return RecallOutcome.failure(recallType, System.currentTimeMillis() - startTime, e.getClass().getSimpleName());
         }
+    }
+
+    private List<Float> embedKeyword(String keyword) {
+        float[] queryVectorArray = embeddingModel.embed(keyword);
+        List<Float> queryVector = new ArrayList<>(queryVectorArray.length);
+        for (float v : queryVectorArray) {
+            queryVector.add(v);
+        }
+        return queryVector;
+    }
+
+    private HybridMergeResult mergeByRrf(
+            BookSearchReqDto condition,
+            SearchResponse<SearchBookDocument> knnResponse,
+            SearchResponse<SearchBookDocument> bm25Response) {
+
+        Map<Long, CombinedResult> combinedMap = new HashMap<>();
+        int rankConstant = searchHybridProperties.getRrfRankConstant();
+        double vectorWeight = searchHybridProperties.getVectorWeight();
+        double textWeight = searchHybridProperties.getTextWeight();
+        int knnHitsCount = 0;
+        int bm25HitsCount = 0;
+
+        if (knnResponse != null) {
+            List<Hit<SearchBookDocument>> knnHits = knnResponse.hits().hits();
+            knnHitsCount = knnHits.size();
+            for (int i = 0; i < knnHits.size(); i++) {
+                Hit<SearchBookDocument> hit = knnHits.get(i);
+                SearchBookDocument book = hit.source();
+                if (book == null) continue;
+
+                int rank = i + 1;
+                CombinedResult result = combinedMap.computeIfAbsent(book.getId(),
+                        k -> new CombinedResult(book));
+                result.knnScore = vectorWeight / (rankConstant + rank);
+                result.combinedScore += result.knnScore;
+            }
+        }
+
+        if (bm25Response != null) {
+            List<Hit<SearchBookDocument>> bm25Hits = bm25Response.hits().hits();
+            bm25HitsCount = bm25Hits.size();
+            for (int i = 0; i < bm25Hits.size(); i++) {
+                Hit<SearchBookDocument> hit = bm25Hits.get(i);
+                SearchBookDocument book = hit.source();
+                if (book == null) continue;
+
+                int rank = i + 1;
+                CombinedResult result = combinedMap.computeIfAbsent(book.getId(),
+                        k -> new CombinedResult(book));
+                result.bm25Score = textWeight / (rankConstant + rank);
+                result.combinedScore += result.bm25Score;
+
+                applyHighlight(hit, result.book);
+            }
+        }
+
+        List<CombinedResult> sortedResults = combinedMap.values().stream()
+                .sorted((a, b) -> Double.compare(b.combinedScore, a.combinedScore))
+                .toList();
+
+        int from = (condition.getPageNum() - 1) * condition.getPageSize();
+        int to = Math.min(from + condition.getPageSize(), sortedResults.size());
+        List<CombinedResult> pagedResults = from >= sortedResults.size()
+                ? Collections.emptyList()
+                : sortedResults.subList(from, to);
+
+        List<SearchBookRespDto> list = pagedResults.stream()
+                .map(r -> toSearchBookRespDto(r.book))
+                .collect(Collectors.toList());
+
+        long bothCount = combinedMap.values().stream()
+                .filter(r -> r.bm25Score > 0 && r.knnScore > 0)
+                .count();
+        long bm25OnlyCount = combinedMap.values().stream()
+                .filter(r -> r.bm25Score > 0 && r.knnScore == 0)
+                .count();
+        long knnOnlyCount = combinedMap.values().stream()
+                .filter(r -> r.knnScore > 0 && r.bm25Score == 0)
+                .count();
+
+        RestResp<PageRespDto<SearchBookRespDto>> response = RestResp.ok(PageRespDto.of(
+                condition.getPageNum(), condition.getPageSize(), combinedMap.size(), list));
+        return new HybridMergeResult(response, knnHitsCount, bm25HitsCount, bothCount,
+                bm25OnlyCount, knnOnlyCount, list.size(), combinedMap.size());
     }
 
     /**
      * 执行纯文本搜索（无向量）
      */
     @SneakyThrows
-    private RestResp<PageRespDto<BookInfoRespDto>> executeTextOnlySearch(
-            BookSearchReqDto condition, BoolQuery boolQuery) {
-                
-        SearchResponse<BookEsRespDto> response = esClient.search(s -> {
+    private RestResp<PageRespDto<SearchBookRespDto>> executeTextOnlySearch(
+            BookSearchReqDto condition, BoolQuery bm25Query) {
+
+        long startTime = System.currentTimeMillis();
+        SearchResponse<SearchBookDocument> response = esClient.search(s -> {
             SearchRequest.Builder builder = s.index(EsConsts.BookIndex.INDEX_NAME)
-                .query(q -> q.bool(boolQuery))
+                .query(q -> q.bool(bm25Query))
                 .from((condition.getPageNum() - 1) * condition.getPageSize())
                 .size(condition.getPageSize())
                 .highlight(h -> h.fields(EsConsts.BookIndex.FIELD_BOOK_NAME,
@@ -209,129 +336,103 @@ public class SearchServiceImpl implements SearchService {
                                 t -> t.preTags("<em style='color:red'>").postTags("</em>")));
             applySort(condition, builder);
             return builder;
-        }, BookEsRespDto.class);
+        }, SearchBookDocument.class);
 
         TotalHits total = response.hits().total();
-        List<BookInfoRespDto> list = new ArrayList<>();
+        List<SearchBookRespDto> list = new ArrayList<>();
         
-        for (Hit<BookEsRespDto> hit : response.hits().hits()) {
-            BookEsRespDto book = hit.source();
+        for (Hit<SearchBookDocument> hit : response.hits().hits()) {
+            SearchBookDocument book = hit.source();
             if (book == null) continue;
 
             // 处理高亮
-            if (hit.highlight() != null) {
-                if (!CollectionUtils.isEmpty(hit.highlight().get(EsConsts.BookIndex.FIELD_BOOK_NAME))) {
-                    book.setBookName(hit.highlight().get(EsConsts.BookIndex.FIELD_BOOK_NAME).getFirst());
-                }
-                if (!CollectionUtils.isEmpty(hit.highlight().get(EsConsts.BookIndex.FIELD_AUTHOR_NAME))) {
-                    book.setAuthorName(hit.highlight().get(EsConsts.BookIndex.FIELD_AUTHOR_NAME).getFirst());
-                }
-            }
+            applyHighlight(hit, book);
             
-            list.add(BookInfoRespDto.builder()
-                    .id(book.getId())
-                    .bookName(book.getBookName())
-                    .categoryName(book.getCategoryName())
-                    .authorName(book.getAuthorName())
-                    .wordCount(book.getWordCount())
-                    .lastChapterName(book.getLastChapterName())
-                    .bookStatus(book.getBookStatus())
-                    .picUrl(book.getPicUrl())
-                    .build());
+            list.add(toSearchBookRespDto(book));
         }
 
         long totalValue = total != null ? total.value() : 0;
+
+        log.info("SEARCH_METRIC|mode=text|keywordLength={}|pageNum={}|pageSize={}|resultCount={}|totalHits={}|totalLatencyMs={}",
+                safeKeywordLength(condition), condition.getPageNum(), condition.getPageSize(), list.size(),
+                totalValue, System.currentTimeMillis() - startTime);
         
         return RestResp.ok(
                 PageRespDto.of(condition.getPageNum(), condition.getPageSize(), totalValue, list));
     }
 
-    @SneakyThrows
-    @Override
-    public RestResp<List<AuditExperienceSearchRespDto>> searchAuditExperience(AuditExperienceSearchReqDto reqDto) {
-        String contentText = reqDto.getContentText();
-        if (StringUtils.isBlank(contentText)) {
-            return RestResp.ok(Collections.emptyList());
+    private int safeKeywordLength(BookSearchReqDto condition) {
+        return condition.getKeyword() == null ? 0 : condition.getKeyword().length();
+    }
+
+    private void applyHighlight(Hit<SearchBookDocument> hit, SearchBookDocument book) {
+        if (hit.highlight() == null) {
+            return;
         }
-        
-        // 截断文本以防过长导致 embedding 报错
-        if (contentText.length() > 2000) {
-            contentText = contentText.substring(0, 2000);
+        if (!CollectionUtils.isEmpty(hit.highlight().get(EsConsts.BookIndex.FIELD_BOOK_NAME))) {
+            book.setBookName(hit.highlight().get(EsConsts.BookIndex.FIELD_BOOK_NAME).getFirst());
         }
-
-        // 1. 生成查询向量
-        float[] queryVectorArray = embeddingModel.embed(contentText);
-        List<Float> queryVector = new ArrayList<>();
-        for (float v : queryVectorArray) {
-            queryVector.add(v);
+        if (!CollectionUtils.isEmpty(hit.highlight().get(EsConsts.BookIndex.FIELD_AUTHOR_NAME))) {
+            book.setAuthorName(hit.highlight().get(EsConsts.BookIndex.FIELD_AUTHOR_NAME).getFirst());
         }
+    }
 
-        // 2. 执行 KNN 查询
-        int topK = reqDto.getTopK() != null ? reqDto.getTopK() : 3;
-        double threshold = reqDto.getSimilarityThreshold() != null ? reqDto.getSimilarityThreshold() : 0.75;
-
-        SearchResponse<Map> knnResponse = esClient.search(s -> s
-            .index(EsConsts.AuditExperienceIndex.INDEX_NAME)
-            .knn(knn -> knn
-                .field(EsConsts.AuditExperienceIndex.FIELD_CONTENT_VECTOR)
-                .k(topK)
-                .numCandidates(Math.max(topK * 2, 20))
-                .queryVector(queryVector)
-            )
-            .size(topK)
-        , Map.class);
-
-        // 3. 封装结果并过滤相似度
-        List<AuditExperienceSearchRespDto> resultList = new ArrayList<>();
-        for (Hit<Map> hit : knnResponse.hits().hits()) {
-            Double score = hit.score();
-            if (score == null || score < threshold) {
-                continue; // 过滤掉低于相似度阈值的结果
-            }
-
-            Map source = hit.source();
-            if (source == null) continue;
-
-            AuditExperienceSearchRespDto dto = new AuditExperienceSearchRespDto();
-            dto.setScore(score);
-            
-            Object auditStatusObj = source.get(EsConsts.AuditExperienceIndex.FIELD_AUDIT_STATUS);
-            if (auditStatusObj instanceof Number) {
-                dto.setAuditStatus(((Number) auditStatusObj).intValue());
-            }
-            
-            Object violationLabelObj = source.get(EsConsts.AuditExperienceIndex.FIELD_VIOLATION_LABEL);
-            if (violationLabelObj != null) {
-                dto.setViolationLabel(violationLabelObj.toString());
-            }
-            
-            Object keySnippetObj = source.get(EsConsts.AuditExperienceIndex.FIELD_KEY_SNIPPET);
-            if (keySnippetObj != null) {
-                dto.setKeySnippet(keySnippetObj.toString());
-            }
-            
-            Object auditRuleObj = source.get(EsConsts.AuditExperienceIndex.FIELD_AUDIT_RULE);
-            if (auditRuleObj != null) {
-                dto.setAuditRule(auditRuleObj.toString());
-            }
-
-            resultList.add(dto);
-        }
-
-        return RestResp.ok(resultList);
+    private SearchBookRespDto toSearchBookRespDto(SearchBookDocument book) {
+        return SearchBookRespDto.builder()
+                .id(book.getId())
+                .bookName(book.getBookName())
+                .categoryName(book.getCategoryName())
+                .authorName(book.getAuthorName())
+                .wordCount(book.getWordCount())
+                .lastChapterName(book.getLastChapterName())
+                .bookStatus(book.getBookStatus())
+                .picUrl(book.getPicUrl())
+                .build();
     }
 
     /**
      * 内部类：用于合并 KNN 和 BM25 的结果
 
      */
+    private record RecallOutcome<T>(
+            String recallType,
+            SearchResponse<T> response,
+            long latencyMs,
+            boolean timeout,
+            boolean success,
+            String errorMessage) {
+
+        static <T> RecallOutcome<T> success(String recallType, SearchResponse<T> response, long latencyMs) {
+            return new RecallOutcome<>(recallType, response, latencyMs, false, true, null);
+        }
+
+        static <T> RecallOutcome<T> failure(String recallType, long latencyMs, String errorMessage) {
+            return new RecallOutcome<>(recallType, null, latencyMs, false, false, errorMessage);
+        }
+
+        static <T> RecallOutcome<T> timeout(String recallType, long timeoutMillis) {
+            return new RecallOutcome<>(recallType, null, timeoutMillis, true, false, "timeout");
+        }
+    }
+
+    private record HybridMergeResult(
+            RestResp<PageRespDto<SearchBookRespDto>> response,
+            int knnHits,
+            int bm25Hits,
+            long bothCount,
+            long bm25OnlyCount,
+            long knnOnlyCount,
+            int resultCount,
+            int totalHits) {
+    }
+
     private static class CombinedResult {
-        BookEsRespDto book;
+        SearchBookDocument book;
         double knnScore = 0.0;
         double bm25Score = 0.0;
         double combinedScore = 0.0;
 
-        CombinedResult(BookEsRespDto book) {
+        CombinedResult(SearchBookDocument book) {
             this.book = book;
         }
     }
@@ -349,50 +450,16 @@ public class SearchServiceImpl implements SearchService {
     }
 
     /**
-     * 构建检索条件 (BoolQuery)
-     * 将之前的 void 方法改为填充 BoolQuery.Builder
+     * 构建结构化过滤条件，不包含 keyword 文本查询。
      */
-    private void buildSearchCondition(BookSearchReqDto condition,
-                                      BoolQuery.Builder b) {
+    private BoolQuery buildFilterCondition(BookSearchReqDto condition) {
+        BoolQuery.Builder b = new BoolQuery.Builder();
 
         // 只查有字数的小说
         b.must(RangeQuery.of(m -> m
                 .field(EsConsts.BookIndex.FIELD_WORD_COUNT)
                 .gt(JsonData.of(0))
         )._toQuery());
-
-        if (!StringUtils.isBlank(condition.getKeyword())) {
-            // 关键词匹配 (Text Search)
-            // 根据 searchMode 动态调整匹配策略
-            int mode = condition.getSearchMode() == null ? 0 : condition.getSearchMode();
-            if (mode == 2) {
-                // 模式2：只搜书名，精准+模糊组合
-                // 解决特殊分词（如中英混合）导致match查询不全的问题
-                b.must(m -> m.bool(bool -> bool
-                    // 策略 A: 分词精确匹配 (要求分词全中)
-                    .should(s -> s.match(t -> t
-                        .field(EsConsts.BookIndex.FIELD_BOOK_NAME)
-                        .query(condition.getKeyword())
-                        .operator(co.elastic.clients.elasticsearch._types.query_dsl.Operator.And)
-                    ))
-                    // 策略 B: Keyword 通配符匹配 (解决分词搞不定的情况，类似 SQL 的 like %keyword%)
-                    .should(s -> s.wildcard(w -> w
-                        .field(EsConsts.BookIndex.FIELD_BOOK_NAME + ".keyword")
-                        .value("*" + condition.getKeyword() + "*")
-                    ))
-                    // 只要满足 A 或 B 其中一个即可
-                    .minimumShouldMatch("1") 
-                ));
-            } else {
-                // 其他模式（智能/AI）：多字段匹配
-                b.must((q -> q.multiMatch(t -> t
-                        .fields(EsConsts.BookIndex.FIELD_BOOK_NAME + "^2",
-                                EsConsts.BookIndex.FIELD_AUTHOR_NAME + "^1.8",
-                                EsConsts.BookIndex.FIELD_BOOK_DESC + "^0.1")
-                        .query(condition.getKeyword())
-                )));
-            }
-        }
 
         // 精确查询
         if (Objects.nonNull(condition.getWorkDirection())) {
@@ -417,6 +484,13 @@ public class SearchServiceImpl implements SearchService {
             )._toQuery());
         }
 
+        if (Objects.nonNull(condition.getIsVip())) {
+            b.must(TermQuery.of(m -> m
+                    .field(EsConsts.BookIndex.FIELD_IS_VIP)
+                    .value(condition.getIsVip())
+            )._toQuery());
+        }
+
         // 范围查询
         if (Objects.nonNull(condition.getWordCountMin())) {
             b.must(RangeQuery.of(m -> m
@@ -438,5 +512,66 @@ public class SearchServiceImpl implements SearchService {
                     .gte(JsonData.of(condition.getUpdateTimeMin().getTime()))
             )._toQuery());
         }
+
+        return b.build();
+    }
+
+    /**
+     * 构建 BM25 文本查询条件：结构化 filter + keyword 文本条件。
+     */
+    private BoolQuery buildBm25Condition(BookSearchReqDto condition, boolean exactMode) {
+        BoolQuery.Builder b = new BoolQuery.Builder();
+        buildFilterCondition(condition).must().forEach(b::must);
+
+        if (StringUtils.isBlank(condition.getKeyword())) {
+            return b.build();
+        }
+
+        if (exactMode) {
+            buildExactTextCondition(condition, b);
+        } else {
+            buildMultiFieldTextCondition(condition, b);
+        }
+        return b.build();
+    }
+
+    /**
+     * 精确检索：书名/作者优先，兼容分词 AND 和 keyword 通配符。
+     */
+    private void buildExactTextCondition(BookSearchReqDto condition, BoolQuery.Builder b) {
+        String keyword = condition.getKeyword();
+        b.must(m -> m.bool(bool -> bool
+                .should(s -> s.match(t -> t
+                        .field(EsConsts.BookIndex.FIELD_BOOK_NAME)
+                        .query(keyword)
+                        .operator(co.elastic.clients.elasticsearch._types.query_dsl.Operator.And)
+                ))
+                .should(s -> s.match(t -> t
+                        .field(EsConsts.BookIndex.FIELD_AUTHOR_NAME)
+                        .query(keyword)
+                        .operator(co.elastic.clients.elasticsearch._types.query_dsl.Operator.And)
+                ))
+                .should(s -> s.wildcard(w -> w
+                        .field(EsConsts.BookIndex.FIELD_BOOK_NAME + ".keyword")
+                        .value("*" + keyword + "*")
+                ))
+                .should(s -> s.wildcard(w -> w
+                        .field(EsConsts.BookIndex.FIELD_AUTHOR_NAME + ".keyword")
+                        .value("*" + keyword + "*")
+                ))
+                .minimumShouldMatch("1")
+        ));
+    }
+
+    /**
+     * 智能检索中的 BM25 路：书名、作者、简介多字段召回。
+     */
+    private void buildMultiFieldTextCondition(BookSearchReqDto condition, BoolQuery.Builder b) {
+        b.must(q -> q.multiMatch(t -> t
+                .fields(EsConsts.BookIndex.FIELD_BOOK_NAME + "^2",
+                        EsConsts.BookIndex.FIELD_AUTHOR_NAME + "^1.8",
+                        EsConsts.BookIndex.FIELD_BOOK_DESC + "^0.1")
+                .query(condition.getKeyword())
+        ));
     }
 }

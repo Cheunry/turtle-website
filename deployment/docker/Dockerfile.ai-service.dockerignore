@@ -1,0 +1,5 @@
+**
+!novel-ai/
+!novel-ai/novel-ai-service/
+!novel-ai/novel-ai-service/target/
+!novel-ai/novel-ai-service/target/*.jar

@@ -1,0 +1,4 @@
+**
+!novel-search/
+!novel-search/target/
+!novel-search/target/*.jar

@@ -5,10 +5,11 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
 import org.springframework.cloud.openfeign.EnableFeignClients;
 import org.springframework.scheduling.annotation.EnableScheduling;
+import com.novel.book.feign.BookRepairClient;
 
 @SpringBootApplication(scanBasePackages = {"com.novel"})
 @EnableDiscoveryClient
-@EnableFeignClients(basePackages = {"com.novel.book.feign"})
+@EnableFeignClients(clients = BookRepairClient.class)
 @EnableScheduling
 public class NovelSearchApplication {
 

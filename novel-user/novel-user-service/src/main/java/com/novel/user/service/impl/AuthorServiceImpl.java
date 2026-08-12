@@ -15,31 +15,25 @@ import com.novel.user.dto.req.CoverGenerationFailedReqDto;
 import com.novel.user.service.AuthorService;
 import com.novel.user.service.CacheService;
 import com.novel.user.service.MessageService;
-import com.novel.user.feign.BookFeignManager;
+import com.novel.user.mq.UserProjectionEventPublisher;
 import com.novel.user.dto.req.MessagePageReqDto;
 import com.novel.user.dto.resp.MessageRespDto;
-import com.novel.book.dto.req.*;
-import com.novel.book.dto.resp.BookChapterRespDto;
-import com.novel.book.dto.resp.BookInfoRespDto;
-import com.novel.book.dto.mq.BookSubmitMqDto;
-import com.novel.book.dto.mq.ChapterSubmitMqDto;
 import com.novel.ai.dto.req.CoverImageAsyncSubmitReqDto;
 import com.novel.ai.dto.resp.ImageGenJobStatusRespDto;
 import com.novel.ai.dto.resp.ImageGenJobSubmitRespDto;
-import com.novel.ai.feign.AiFeign;
-import com.novel.book.dto.req.BookAuditReqDto;
-import com.novel.book.dto.req.ChapterAuditReqDto;
-import com.novel.book.dto.req.BookCoverReqDto;
+import com.novel.ai.feign.AiInteractiveClient;
+import com.novel.ai.audit.dto.BookAuditReqDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
+import com.novel.ai.dto.req.BookCoverReqDto;
 import com.novel.ai.dto.req.TextPolishReqDto;
-import com.novel.book.dto.resp.BookAuditRespDto;
-import com.novel.book.dto.resp.ChapterAuditRespDto;
+import com.novel.ai.audit.dto.BookAuditRespDto;
+import com.novel.ai.audit.dto.ChapterAuditRespDto;
 import com.novel.ai.dto.resp.TextPolishRespDto;
 import com.novel.common.constant.AmqpConsts;
 import com.novel.common.constant.ApiRouterConsts;
 import com.novel.common.constant.CacheConsts;
 import com.novel.common.constant.DatabaseConsts;
 import com.novel.common.constant.ErrorCodeEnum;
-import com.novel.common.req.PageReqDto;
 import com.novel.common.resp.PageRespDto;
 import com.novel.common.resp.RestResp;
 import lombok.RequiredArgsConstructor;
@@ -73,11 +67,11 @@ public class AuthorServiceImpl implements AuthorService {
     private final StringRedisTemplate stringRedisTemplate;
     private final RocketMQTemplate rocketMQTemplate;
     private final TransactionTemplate transactionTemplate;
-    private final BookFeignManager bookFeignManager;
     private final MessageService messageService;
-    private final AiFeign aiFeign;
+    private final AiInteractiveClient aiClient;
     private final WebClient aiInnerWebClient;
     private final CacheService cacheService;
+    private final UserProjectionEventPublisher projectionEventPublisher;
 
     /**
      * 作家注册
@@ -85,6 +79,7 @@ public class AuthorServiceImpl implements AuthorService {
      * @return Void
      */
     @Override
+    @org.springframework.transaction.annotation.Transactional(rollbackFor = Exception.class)
     public RestResp<Void> authorRegister(AuthorRegisterReqDto dto) {
         // 校验该用户是否已注册为作家
         AuthorInfoDto author = getAuthorInfoByUserId(dto.getUserId());
@@ -110,6 +105,7 @@ public class AuthorServiceImpl implements AuthorService {
         authorInfo.setCreateTime(LocalDateTime.now());
         authorInfo.setUpdateTime(LocalDateTime.now());
         authorInfoMapper.insert(authorInfo);
+        projectionEventPublisher.authorIdentityChanged(authorInfo);
 
         // 初始化 Redis 中的积分
         Long authorId = authorInfo.getId();
@@ -619,171 +615,6 @@ public class AuthorServiceImpl implements AuthorService {
     }
 
     @Override
-    public RestResp<Void> publishBook(Long authorId, String penName, BookAddReqDto dto, Boolean auditEnable) {
-        // 构建MQ消息
-        BookSubmitMqDto mqDto = BookSubmitMqDto.builder()
-                .operationType("ADD")
-                .authorId(authorId)
-                .penName(penName)
-                .workDirection(dto.getWorkDirection())
-                .categoryId(dto.getCategoryId())
-                .categoryName(dto.getCategoryName())
-                .picUrl(dto.getPicUrl())
-                .bookName(dto.getBookName())
-                .bookDesc(dto.getBookDesc())
-                .isVip(dto.getIsVip())
-                .bookStatus(dto.getBookStatus())
-                .auditEnable(auditEnable)
-                .build();
-        
-        // 发送MQ消息
-        try {
-            String destination = AmqpConsts.BookSubmitMq.TOPIC + ":" + AmqpConsts.BookSubmitMq.TAG_SUBMIT;
-            rocketMQTemplate.convertAndSend(destination, mqDto);
-            log.debug("书籍新增请求已发送到MQ，bookName: {}, authorId: {}", dto.getBookName(), authorId);
-        } catch (Exception e) {
-            log.error("发送书籍新增MQ消息失败，bookName: {}, authorId: {}", dto.getBookName(), authorId, e);
-            return RestResp.fail(ErrorCodeEnum.SYSTEM_ERROR, "提交失败，请稍后重试");
-        }
-        
-        return RestResp.ok();
-    }
-
-    @Override
-    public RestResp<Void> updateBook(Long authorId, Long bookId, BookUptReqDto dto, Boolean auditEnable) {
-        // 构建MQ消息
-        BookSubmitMqDto mqDto = BookSubmitMqDto.builder()
-                .operationType("UPDATE")
-                .bookId(bookId)
-                .authorId(authorId)
-                .picUrl(dto.getPicUrl())
-                .bookName(dto.getBookName())
-                .bookDesc(dto.getBookDesc())
-                .categoryId(dto.getCategoryId())
-                .categoryName(dto.getCategoryName())
-                .workDirection(dto.getWorkDirection())
-                .isVip(dto.getIsVip())
-                .bookStatus(dto.getBookStatus())
-                .auditEnable(auditEnable)
-                .build();
-        
-        // 发送MQ消息
-        try {
-            String destination = AmqpConsts.BookSubmitMq.TOPIC + ":" + AmqpConsts.BookSubmitMq.TAG_SUBMIT;
-            rocketMQTemplate.convertAndSend(destination, mqDto);
-            log.debug("书籍更新请求已发送到MQ，bookId: {}, authorId: {}", bookId, authorId);
-        } catch (Exception e) {
-            log.error("发送书籍更新MQ消息失败，bookId: {}, authorId: {}", bookId, authorId, e);
-            return RestResp.fail(ErrorCodeEnum.SYSTEM_ERROR, "提交失败，请稍后重试");
-        }
-        
-        return RestResp.ok();
-    }
-
-    @Override
-    public RestResp<Void> deleteBook(Long bookId) {
-        BookDelReqDto dto = new BookDelReqDto();
-        dto.setBookId(bookId);
-        return bookFeignManager.deleteBook(dto);
-    }
-
-    @Override
-    public RestResp<Void> publishBookChapter(Long authorId, Long bookId, ChapterAddReqDto dto, Boolean auditEnable) {
-        dto.setAuthorId(authorId);
-        dto.setBookId(bookId);
-        
-        // 构建章节提交MQ消息
-        ChapterSubmitMqDto submitDto = ChapterSubmitMqDto.builder()
-                .bookId(bookId)
-                .authorId(authorId)
-                .chapterNum(dto.getChapterNum())
-                .chapterName(dto.getChapterName())
-                .content(dto.getContent())
-                .isVip(dto.getIsVip())
-                .operationType("CREATE")
-                .auditEnable(auditEnable)
-                .build();
-        
-        // 发送MQ消息
-        try {
-            String destination = AmqpConsts.ChapterSubmitMq.TOPIC + ":" + AmqpConsts.ChapterSubmitMq.TAG_SUBMIT;
-            rocketMQTemplate.convertAndSend(destination, submitDto);
-            log.debug("章节新增请求已发送到MQ，bookId: {}, chapterNum: {}", bookId, dto.getChapterNum());
-        } catch (Exception e) {
-            log.error("发送章节新增MQ消息失败，bookId: {}, chapterNum: {}", bookId, dto.getChapterNum(), e);
-            return RestResp.fail(ErrorCodeEnum.SYSTEM_ERROR, "提交失败，请稍后重试");
-        }
-        
-        return RestResp.ok();
-    }
-
-    @Override
-    public RestResp<Void> updateBookChapter(Long authorId, Long bookId, Integer chapterNum, ChapterUptReqDto dto, Boolean auditEnable) {
-        dto.setBookId(bookId);
-        dto.setOldChapterNum(chapterNum);
-        dto.setAuthorId(authorId);
-        
-        // 构建章节提交MQ消息
-        ChapterSubmitMqDto submitDto = ChapterSubmitMqDto.builder()
-                .bookId(bookId)
-                .authorId(authorId)
-                .oldChapterNum(chapterNum)
-                .chapterNum(dto.getChapterNum())
-                .chapterName(dto.getChapterName())
-                .content(dto.getContent())
-                .isVip(dto.getIsVip())
-                .operationType("UPDATE")
-                .auditEnable(auditEnable)
-                .build();
-        
-        // 发送MQ消息
-        try {
-            String destination = AmqpConsts.ChapterSubmitMq.TOPIC + ":" + AmqpConsts.ChapterSubmitMq.TAG_SUBMIT;
-            rocketMQTemplate.convertAndSend(destination, submitDto);
-            log.debug("章节更新请求已发送到MQ，bookId: {}, chapterNum: {}", bookId, chapterNum);
-        } catch (Exception e) {
-            log.error("发送章节更新MQ消息失败，bookId: {}, chapterNum: {}", bookId, chapterNum, e);
-            return RestResp.fail(ErrorCodeEnum.SYSTEM_ERROR, "提交失败，请稍后重试");
-        }
-        
-        return RestResp.ok();
-    }
-
-    @Override
-    public RestResp<Void> deleteBookChapter(Long bookId, Integer chapterNum) {
-        ChapterDelReqDto dto = new ChapterDelReqDto();
-        dto.setBookId(bookId);
-        dto.setChapterNum(chapterNum);
-        return bookFeignManager.deleteBookChapter(dto);
-    }
-
-    @Override
-    public RestResp<PageRespDto<BookInfoRespDto>> listBooks(Long authorId, BookPageReqDto dto) {
-        dto.setAuthorId(authorId);
-        return bookFeignManager.listPublishBooks(dto);
-    }
-
-    @Override
-    public RestResp<PageRespDto<BookChapterRespDto>> listBookChapters(Long authorId, Long bookId, PageReqDto dto) {
-        ChapterPageReqDto chapterPageReqDto = new ChapterPageReqDto();
-        chapterPageReqDto.setBookId(bookId);
-        chapterPageReqDto.setPageNum(dto.getPageNum());
-        chapterPageReqDto.setPageSize(dto.getPageSize());
-        chapterPageReqDto.setAuthorId(authorId);
-        return bookFeignManager.listPublishBookChapters(chapterPageReqDto);
-    }
-
-    @Override
-    public RestResp<BookChapterRespDto> getBookChapter(Long bookId, Integer chapterNum) {
-        return bookFeignManager.getBookChapter(bookId, chapterNum);
-    }
-
-    @Override
-    public RestResp<BookInfoRespDto> getBookById(Long bookId) {
-        return bookFeignManager.getBookByIdForAuthor(bookId);
-    }
-
-    @Override
     public RestResp<PageRespDto<MessageRespDto>> listAuthorMessages(MessagePageReqDto pageReqDto) {
         // 明确指定只查询作者消息（receiver_type=1），避免与普通用户消息混淆
         pageReqDto.setReceiverType(DatabaseConsts.MessageReceiveTable.RECEIVER_TYPE_AUTHOR);
@@ -855,7 +686,7 @@ public class AuthorServiceImpl implements AuthorService {
                         .chapterName(dto.getTitle())
                         .content(dto.getContent())
                         .build();
-                RestResp<ChapterAuditRespDto> aiResp = aiFeign.auditChapter(chapterReq);
+                RestResp<ChapterAuditRespDto> aiResp = aiClient.auditChapter(chapterReq);
                 if (!aiResp.isOk()) {
                      throw new RuntimeException("AI章节审核失败: " + aiResp.getMessage());
                 }
@@ -867,7 +698,7 @@ public class AuthorServiceImpl implements AuthorService {
                         .bookName(dto.getBookName())
                         .bookDesc(dto.getBookDesc())
                         .build();
-                RestResp<BookAuditRespDto> aiResp = aiFeign.auditBook(bookReq);
+                RestResp<BookAuditRespDto> aiResp = aiClient.auditBook(bookReq);
                  if (!aiResp.isOk()) {
                      throw new RuntimeException("AI书籍审核失败: " + aiResp.getMessage());
                 }
@@ -907,7 +738,7 @@ public class AuthorServiceImpl implements AuthorService {
             polishReq.setStyle(dto.getStyle());
             polishReq.setRequirement(dto.getRequirement());
             
-            RestResp<TextPolishRespDto> aiResp = aiFeign.polishText(polishReq);
+            RestResp<TextPolishRespDto> aiResp = aiClient.polishText(polishReq);
             if (!aiResp.isOk()) {
                 throw new RuntimeException("AI润色失败: " + aiResp.getMessage());
             }
@@ -1058,7 +889,7 @@ public class AuthorServiceImpl implements AuthorService {
         log.info("生成封面提示词请求，作者ID: {}, 小说ID: {}, 小说名: {}", authorId, reqDto.getId(), reqDto.getBookName());
         try {
             // 注意：此接口不扣积分，仅调用AI服务生成提示词
-            RestResp<String> promptResp = aiFeign.getBookCoverPrompt(reqDto);
+            RestResp<String> promptResp = aiClient.getBookCoverPrompt(reqDto);
             if (!promptResp.isOk()) {
                 log.warn("生成封面提示词失败，作者ID: {}, 小说ID: {}, 错误: {}", authorId, reqDto.getId(), promptResp.getMessage());
                 return RestResp.fail(ErrorCodeEnum.SYSTEM_ERROR, "生成封面提示词失败: " + promptResp.getMessage());
@@ -1102,7 +933,7 @@ public class AuthorServiceImpl implements AuthorService {
                                 .categoryName(dto.getCategoryName())
                                 .build();
 
-                RestResp<String> promptResp = aiFeign.getBookCoverPrompt(coverReq);
+                RestResp<String> promptResp = aiClient.getBookCoverPrompt(coverReq);
                 if (!promptResp.isOk()) {
                     throw new RuntimeException("获取封面提示词失败: " + promptResp.getMessage());
                 }
@@ -1119,7 +950,7 @@ public class AuthorServiceImpl implements AuthorService {
             asyncReq.setRelatedDesc(dto.getRelatedDesc());
             asyncReq.setRequestId(dto.getRequestId());
 
-            RestResp<ImageGenJobSubmitRespDto> submitResp = aiFeign.submitImageGenerationAsync(asyncReq);
+            RestResp<ImageGenJobSubmitRespDto> submitResp = aiClient.submitImageGenerationAsync(asyncReq);
             if (!submitResp.isOk()) {
                 RestResp<Void> rb = rollbackPoints(dto);
                 if (!rb.isOk()) {
@@ -1147,7 +978,7 @@ public class AuthorServiceImpl implements AuthorService {
         if (jobId == null || jobId.isBlank()) {
             return RestResp.fail(ErrorCodeEnum.USER_REQUEST_PARAM_ERROR, "任务ID无效");
         }
-        RestResp<ImageGenJobStatusRespDto> r = aiFeign.getImageGenJob(jobId);
+        RestResp<ImageGenJobStatusRespDto> r = aiClient.getImageGenJob(jobId);
         if (!r.isOk() || r.getData() == null) {
             return RestResp.fail(ErrorCodeEnum.USER_REQUEST_PARAM_ERROR,
                     r.getMessage() != null ? r.getMessage() : "查询任务失败");

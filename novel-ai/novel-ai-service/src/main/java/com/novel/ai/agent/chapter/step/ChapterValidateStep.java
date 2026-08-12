@@ -3,8 +3,8 @@ package com.novel.ai.agent.chapter.step;
 import com.novel.ai.agent.chapter.ChapterAuditContext;
 import com.novel.ai.agent.core.AuditStep;
 import com.novel.ai.agent.core.StepResult;
-import com.novel.book.dto.req.ChapterAuditReqDto;
-import com.novel.book.dto.resp.ChapterAuditRespDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
+import com.novel.ai.audit.dto.ChapterAuditRespDto;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;

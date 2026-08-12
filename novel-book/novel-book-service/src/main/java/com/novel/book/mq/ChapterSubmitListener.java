@@ -7,9 +7,12 @@ import com.novel.book.dao.entity.ContentAudit;
 import com.novel.book.dao.mapper.BookChapterMapper;
 import com.novel.book.dao.mapper.BookInfoMapper;
 import com.novel.book.dao.mapper.ContentAuditMapper;
-import com.novel.book.dto.mq.ChapterAuditRequestMqDto;
 import com.novel.book.dto.mq.ChapterSubmitMqDto;
+import com.novel.book.contract.event.ChapterPublishedV1;
 import com.novel.common.constant.AmqpConsts;
+import com.novel.common.event.EventEnvelope;
+import com.novel.config.event.OutboxService;
+import com.novel.ai.contract.event.ContentAuditRequestedV1;
 import com.novel.common.constant.DatabaseConsts;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -42,7 +45,8 @@ public class ChapterSubmitListener implements RocketMQListener<ChapterSubmitMqDt
     private final BookInfoMapper bookInfoMapper;
     private final BookChapterMapper bookChapterMapper;
     private final ContentAuditMapper contentAuditMapper;
-    private final BookRocketMqTxPublisher bookRocketMqTxPublisher;
+    private final BookSearchDocumentEventPublisher searchDocumentEventPublisher;
+    private final OutboxService outboxService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -75,7 +79,7 @@ public class ChapterSubmitListener implements RocketMQListener<ChapterSubmitMqDt
         } catch (Exception e) {
             log.error("处理章节提交MQ消息失败，bookId: {}, operationType: {}", 
                     submitDto.getBookId(), submitDto.getOperationType(), e);
-            // 不抛出异常，避免MQ消息重复消费
+            throw new IllegalStateException("chapter submit consumer transaction failed", e);
         }
     }
 
@@ -234,8 +238,7 @@ public class ChapterSubmitListener implements RocketMQListener<ChapterSubmitMqDt
         log.debug("书籍信息更新完成，bookId: {}, 新字数: {}", bookId, updateBook.getWordCount());
 
         if (bookInfo.getAuditStatus() != null && bookInfo.getAuditStatus() == 1) {
-            String destination = AmqpConsts.BookChangeMq.TOPIC + ":" + AmqpConsts.BookChangeMq.TAG_UPDATE;
-            bookRocketMqTxPublisher.sendAfterLocalDbCommit(destination, bookId);
+            searchDocumentEventPublisher.publishUpsertAfterCommit(bookId);
             log.debug("MQ 已注册事务投递（提交后）: ES同步 bookId={}", bookId);
         }
     }
@@ -270,21 +273,15 @@ public class ChapterSubmitListener implements RocketMQListener<ChapterSubmitMqDt
     private void sendAuditRequest(BookChapter chapter, BookInfo bookInfo) {
         Integer version = chapter.getVersion() != null ? chapter.getVersion() : 0;
         String taskId = generateTaskId(chapter.getId(), version);
-        ChapterAuditRequestMqDto auditRequest = ChapterAuditRequestMqDto.builder()
-                .taskId(taskId)
-                .chapterId(chapter.getId())
-                .bookId(chapter.getBookId())
-                .chapterNum(chapter.getChapterNum())
-                .chapterName(chapter.getChapterName())
-                .content(chapter.getContent())
-                .categoryId(bookInfo != null ? bookInfo.getCategoryId() : null)
-                .categoryName(bookInfo != null ? bookInfo.getCategoryName() : null)
-                .authorId(bookInfo != null ? bookInfo.getAuthorId() : null)
-                .version(version)
-                .build();
+        ContentAuditRequestedV1 auditRequest = new ContentAuditRequestedV1(taskId, "CHAPTER",
+                chapter.getId(), chapter.getBookId(), bookInfo == null ? null : bookInfo.getAuthorId(),
+                chapter.getChapterName(), chapter.getContent(), bookInfo == null ? null : bookInfo.getCategoryId(),
+                bookInfo == null ? null : bookInfo.getCategoryName(), chapter.getChapterNum(), version.longValue());
         String destination = AmqpConsts.BookAuditRequestMq.TOPIC + ":"
                 + AmqpConsts.BookAuditRequestMq.TAG_AUDIT_CHAPTER_REQUEST;
-        bookRocketMqTxPublisher.sendAfterLocalDbCommit(destination, auditRequest);
+        outboxService.append(destination, EventEnvelope.create(ContentAuditRequestedV1.TYPE,
+                "novel-book-service", "BookChapter", String.valueOf(chapter.getId()), version.longValue(),
+                null, auditRequest));
         log.debug("章节审核请求已注册事务投递 chapterId={} taskId={}", chapter.getId(), taskId);
     }
 
@@ -295,19 +292,14 @@ public class ChapterSubmitListener implements RocketMQListener<ChapterSubmitMqDt
         if (bookInfo == null) {
             return;
         }
-        com.novel.book.dto.mq.BookChapterUpdateDto updateDto =
-                com.novel.book.dto.mq.BookChapterUpdateDto.builder()
-                        .bookId(bookInfo.getId())
-                        .bookName(bookInfo.getBookName())
-                        .authorId(bookInfo.getAuthorId())
-                        .authorName(bookInfo.getAuthorName())
-                        .chapterId(chapter.getId())
-                        .chapterName(chapter.getChapterName())
-                        .chapterNum(chapter.getChapterNum())
-                        .updateTime(LocalDateTime.now())
-                        .build();
-        String destination = AmqpConsts.BookChangeMq.TOPIC + ":" + AmqpConsts.BookChangeMq.TAG_CHAPTER_UPDATE;
-        bookRocketMqTxPublisher.sendAfterLocalDbCommit(destination, updateDto);
+        long version = chapter.getVersion() == null ? 0L : chapter.getVersion().longValue();
+        ChapterPublishedV1 payload = new ChapterPublishedV1(bookInfo.getId(), bookInfo.getBookName(),
+                chapter.getId(), chapter.getChapterNum(), chapter.getChapterName(), bookInfo.getAuthorId(),
+                java.time.Instant.now(), version);
+        outboxService.append(AmqpConsts.BookChangeMq.TOPIC + ":"
+                        + AmqpConsts.BookChangeMq.TAG_CHAPTER_PUBLISHED_V1,
+                EventEnvelope.create(ChapterPublishedV1.TYPE, "novel-book-service", "BookChapter",
+                        String.valueOf(chapter.getId()), version, null, payload));
         log.debug("章节更新通知已注册事务投递 chapterId={}", chapter.getId());
     }
 

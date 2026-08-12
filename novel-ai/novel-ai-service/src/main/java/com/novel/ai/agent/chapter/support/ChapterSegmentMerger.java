@@ -1,6 +1,6 @@
 package com.novel.ai.agent.chapter.support;
 
-import com.novel.book.dto.resp.ChapterAuditRespDto;
+import com.novel.ai.audit.dto.ChapterAuditRespDto;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;

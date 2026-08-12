@@ -1,17 +1,20 @@
 package com.novel.ai.mq;
 
-import com.novel.book.dto.mq.ChapterAuditRequestMqDto;
-import com.novel.book.dto.mq.ChapterAuditResultMqDto;
-import com.novel.book.dto.req.ChapterAuditReqDto;
-import com.novel.book.dto.resp.ChapterAuditRespDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
+import com.novel.ai.audit.dto.ChapterAuditRespDto;
 import com.novel.ai.service.TextService;
+import com.novel.ai.contract.event.ContentAuditCompletedV1;
 import com.novel.common.constant.AmqpConsts;
+import com.novel.common.event.EventEnvelope;
 import com.novel.common.resp.RestResp;
+import com.novel.config.event.InboxService;
+import com.novel.config.event.OutboxService;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
 import org.apache.rocketmq.spring.core.RocketMQListener;
-import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -28,102 +31,84 @@ import java.math.BigDecimal;
     selectorExpression = AmqpConsts.BookAuditRequestMq.TAG_AUDIT_CHAPTER_REQUEST,
     consumerGroup = AmqpConsts.BookAuditRequestMq.CONSUMER_GROUP_AUDIT_CHAPTER_REQUEST
 )
-public class ChapterAuditRequestListener implements RocketMQListener<ChapterAuditRequestMqDto> {
+public class ChapterAuditRequestListener implements RocketMQListener<String> {
 
     private final TextService textService;
-    private final RocketMQTemplate rocketMQTemplate;
+    private final InboxService inboxService;
+    private final OutboxService outboxService;
+    private final ObjectMapper objectMapper;
 
     @Override
-    public void onMessage(ChapterAuditRequestMqDto requestDto) {
+    public void onMessage(String message) {
+        try {
+            EventEnvelope<com.novel.ai.contract.event.ContentAuditRequestedV1> envelope = objectMapper.readValue(message,
+                    new TypeReference<EventEnvelope<com.novel.ai.contract.event.ContentAuditRequestedV1>>() {});
+            inboxService.consumeOnce(AmqpConsts.BookAuditRequestMq.CONSUMER_GROUP_AUDIT_CHAPTER_REQUEST,
+                    envelope.eventId().toString(), envelope.eventType(), () -> process(envelope.payload()));
+        } catch (Exception e) {
+            throw new IllegalStateException("chapter audit request envelope failed", e);
+        }
+    }
+
+    private void process(com.novel.ai.contract.event.ContentAuditRequestedV1 requestDto) {
         log.info("收到章节审核请求，taskId: {}, chapterId: {}, bookId: {}", 
-                requestDto.getTaskId(), requestDto.getChapterId(), requestDto.getBookId());
-        int tn = requestDto.getChapterName() != null ? requestDto.getChapterName().length() : -1;
-        int cn = requestDto.getContent() != null ? requestDto.getContent().length() : -1;
+                requestDto.requestId(), requestDto.contentId(), requestDto.bookId());
+        int tn = requestDto.title() != null ? requestDto.title().length() : -1;
+        int cn = requestDto.content() != null ? requestDto.content().length() : -1;
         log.warn("SENSITIVE_WORD_FILTER MQ consumer chapter audit taskId={} chapterId={} bookId={} titleChars={} contentChars={}",
-                requestDto.getTaskId(), requestDto.getChapterId(), requestDto.getBookId(), tn, cn);
+                requestDto.requestId(), requestDto.contentId(), requestDto.bookId(), tn, cn);
 
         try {
             // 1. 构建审核请求DTO
             ChapterAuditReqDto auditReq = ChapterAuditReqDto.builder()
-                    .bookId(requestDto.getBookId())
-                    .chapterNum(requestDto.getChapterNum())
-                    .chapterName(requestDto.getChapterName())
-                    .content(requestDto.getContent())
-                    .categoryId(requestDto.getCategoryId())
-                    .categoryName(requestDto.getCategoryName())
-                    .authorId(requestDto.getAuthorId())
+                    .bookId(requestDto.bookId())
+                    .chapterNum(requestDto.chapterNum())
+                    .chapterName(requestDto.title())
+                    .content(requestDto.content())
+                    .categoryId(requestDto.categoryId())
+                    .categoryName(requestDto.categoryName())
+                    .authorId(requestDto.authorId())
                     .build();
 
             // 2. 调用AI审核服务
             RestResp<ChapterAuditRespDto> auditResp = textService.auditChapter(auditReq);
 
             // 3. 构建审核结果MQ消息
-            ChapterAuditResultMqDto resultDto;
+            ContentAuditCompletedV1 resultDto;
             if (auditResp.isOk() && auditResp.getData() != null) {
                 ChapterAuditRespDto auditResult = auditResp.getData();
-                resultDto = ChapterAuditResultMqDto.builder()
-                        .taskId(requestDto.getTaskId())
-                        .chapterId(requestDto.getChapterId())
-                        .bookId(requestDto.getBookId())
-                        .version(requestDto.getVersion())
-                        .auditStatus(auditResult.getAuditStatus())
-                        .aiConfidence(auditResult.getAiConfidence())
-                        .auditReason(auditResult.getAuditReason())
-                        .sensitiveWordHits(auditResult.getSensitiveWordHits())
-                        .success(true)
-                        .build();
+                resultDto = new ContentAuditCompletedV1(requestDto.requestId(), "CHAPTER", requestDto.contentId(),
+                        requestDto.bookId(), requestDto.authorId(), auditResult.getAuditStatus(),
+                        auditResult.getAiConfidence() == null ? null : auditResult.getAiConfidence().doubleValue(),
+                        auditResult.getAuditReason(), java.util.List.of(), auditResult.getSensitiveWordHits(),
+                        true, null, requestDto.contentVersion(), java.time.Instant.now());
                 log.info("章节审核完成，taskId: {}, chapterId: {}, auditStatus: {}, confidence: {}", 
-                        requestDto.getTaskId(), requestDto.getChapterId(), 
+                        requestDto.requestId(), requestDto.contentId(),
                         auditResult.getAuditStatus(), auditResult.getAiConfidence());
             } else {
                 // AI审核失败，构建失败结果
-                resultDto = ChapterAuditResultMqDto.builder()
-                        .taskId(requestDto.getTaskId())
-                        .chapterId(requestDto.getChapterId())
-                        .bookId(requestDto.getBookId())
-                        .version(requestDto.getVersion())
-                        .auditStatus(0) // 待审核
-                        .aiConfidence(new BigDecimal("0.0"))
-                        .auditReason(auditResp.getMessage() != null ? 
-                                "AI审核失败: " + auditResp.getMessage() : "AI审核失败: 未知错误")
-                        .success(false)
-                        .errorMessage(auditResp.getMessage())
-                        .build();
+                resultDto = new ContentAuditCompletedV1(requestDto.requestId(), "CHAPTER", requestDto.contentId(),
+                        requestDto.bookId(), requestDto.authorId(), 0, 0.0, auditResp.getMessage(),
+                        java.util.List.of(), java.util.List.of(), false, auditResp.getMessage(),
+                        requestDto.contentVersion(), java.time.Instant.now());
                 log.error("章节审核失败，taskId: {}, chapterId: {}, error: {}", 
-                        requestDto.getTaskId(), requestDto.getChapterId(), auditResp.getMessage());
+                        requestDto.requestId(), requestDto.contentId(), auditResp.getMessage());
             }
 
             // 4. 发送审核结果MQ
             String destination = AmqpConsts.BookAuditResultMq.TOPIC + ":" 
                     + AmqpConsts.BookAuditResultMq.TAG_AUDIT_CHAPTER_RESULT;
-            rocketMQTemplate.convertAndSend(destination, resultDto);
+            outboxService.append(destination, EventEnvelope.create(ContentAuditCompletedV1.TYPE,
+                    "novel-ai-service", "BookChapter", String.valueOf(requestDto.contentId()),
+                    requestDto.contentVersion(), null, resultDto));
             log.debug("章节审核结果已发送到MQ，taskId: {}, chapterId: {}", 
-                    requestDto.getTaskId(), requestDto.getChapterId());
+                    requestDto.requestId(), requestDto.contentId());
 
         } catch (Exception e) {
             log.error("处理章节审核请求异常，taskId: {}, chapterId: {}", 
-                    requestDto.getTaskId(), requestDto.getChapterId(), e);
+                    requestDto.requestId(), requestDto.contentId(), e);
             
-            // 发送失败结果MQ，确保业务服务能感知到失败
-            try {
-                ChapterAuditResultMqDto errorResult = ChapterAuditResultMqDto.builder()
-                        .taskId(requestDto.getTaskId())
-                        .chapterId(requestDto.getChapterId())
-                        .bookId(requestDto.getBookId())
-                        .version(requestDto.getVersion())
-                        .auditStatus(0) // 待审核
-                        .aiConfidence(new BigDecimal("0.0"))
-                        .auditReason("AI审核服务异常: " + e.getMessage())
-                        .success(false)
-                        .errorMessage(e.getMessage())
-                        .build();
-                String destination = AmqpConsts.BookAuditResultMq.TOPIC + ":" 
-                        + AmqpConsts.BookAuditResultMq.TAG_AUDIT_CHAPTER_RESULT;
-                rocketMQTemplate.convertAndSend(destination, errorResult);
-                log.warn("已发送审核失败结果到MQ，taskId: {}", requestDto.getTaskId());
-            } catch (Exception sendEx) {
-                log.error("发送审核失败结果MQ异常，taskId: {}", requestDto.getTaskId(), sendEx);
-            }
+            throw new IllegalStateException("chapter audit request failed", e);
         }
     }
 }

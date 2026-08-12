@@ -5,7 +5,7 @@ import com.novel.ai.agent.chapter.support.ChapterContentSplitter;
 import com.novel.ai.agent.core.AuditStep;
 import com.novel.ai.agent.core.StepResult;
 import com.novel.ai.config.NovelAiLearningAuditProperties;
-import com.novel.book.dto.req.ChapterAuditReqDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.skywalking.apm.toolkit.trace.ActiveSpan;

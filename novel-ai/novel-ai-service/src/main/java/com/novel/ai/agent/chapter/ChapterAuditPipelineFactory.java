@@ -14,7 +14,7 @@ import com.novel.ai.agent.core.CompositeAuditPipelineListener;
 import com.novel.ai.agent.core.LoggingPipelineListener;
 import com.novel.ai.agent.core.MicrometerPipelineListener;
 import com.novel.ai.agent.core.SkywalkingPipelineListener;
-import com.novel.book.dto.resp.ChapterAuditRespDto;
+import com.novel.ai.audit.dto.ChapterAuditRespDto;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
