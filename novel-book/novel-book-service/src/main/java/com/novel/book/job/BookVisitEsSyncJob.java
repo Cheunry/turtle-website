@@ -3,6 +3,7 @@ package com.novel.book.job;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.novel.book.dao.entity.BookInfo;
 import com.novel.book.dao.mapper.BookInfoMapper;
+import com.novel.book.mq.BookSearchDocumentEventPublisher;
 import com.novel.common.constant.AmqpConsts;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -32,7 +33,7 @@ import java.util.stream.Collectors;
 public class BookVisitEsSyncJob {
 
     private final BookInfoMapper bookInfoMapper;
-    private final RocketMQTemplate rocketMQTemplate;
+    private final BookSearchDocumentEventPublisher searchDocumentEventPublisher;
 
     /**
      * 批量更新ES中的书籍访问量
@@ -64,8 +65,6 @@ public class BookVisitEsSyncJob {
             
             // 3. 批量发送MQ消息更新ES
             // 使用批量发送，减少网络IO
-            String destination = AmqpConsts.BookChangeMq.TOPIC + ":" + AmqpConsts.BookChangeMq.TAG_UPDATE;
-            
             // 分批处理，每批1000条，避免单次发送过多消息
             int batchSize = 1000;
             int totalBatches = (bookIds.size() + batchSize - 1) / batchSize;
@@ -76,13 +75,7 @@ public class BookVisitEsSyncJob {
                 List<Long> batchIds = bookIds.subList(start, end);
                 
                 try {
-                    // 构建批量消息
-                    List<Message<Long>> messages = batchIds.stream()
-                            .map(id -> MessageBuilder.withPayload(id).build())
-                            .collect(Collectors.toList());
-                    
-                    // 批量发送
-                    rocketMQTemplate.syncSend(destination, messages);
+                    batchIds.forEach(searchDocumentEventPublisher::publishUpsertAfterCommit);
                     log.debug("已发送第 {}/{} 批ES更新消息，本批数量：{}", 
                             i + 1, totalBatches, batchIds.size());
                 } catch (Exception e) {

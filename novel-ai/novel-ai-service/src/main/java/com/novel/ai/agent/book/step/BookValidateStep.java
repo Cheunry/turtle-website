@@ -3,7 +3,7 @@ package com.novel.ai.agent.book.step;
 import com.novel.ai.agent.book.BookAuditContext;
 import com.novel.ai.agent.core.AuditStep;
 import com.novel.ai.agent.core.StepResult;
-import com.novel.book.dto.resp.BookAuditRespDto;
+import com.novel.ai.audit.dto.BookAuditRespDto;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;

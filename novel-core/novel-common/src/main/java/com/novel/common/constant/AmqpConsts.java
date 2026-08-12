@@ -5,6 +5,24 @@ package com.novel.common.constant;
  */
 public class AmqpConsts {
 
+    public static class AiDomainMq {
+        public static final String TOPIC = "topic-ai-domain";
+        public static final String TAG_JOB_FAILED_V1 = "job_failed_v1";
+        public static final String TAG_AUDIT_EXPERIENCE_UPSERT_V1 = "audit_experience_upsert_v1";
+        public static final String CONSUMER_GROUP_USER_JOB_FAILED = "group-user-ai-job-failed";
+        public static final String CONSUMER_GROUP_AI_AUDIT_EXPERIENCE = "group-ai-audit-experience-upsert";
+    }
+
+    public static class UserDomainMq {
+        public static final String TOPIC = "topic-user-domain";
+        public static final String TAG_PROFILE_CHANGED_V1 = "profile_changed_v1";
+        public static final String TAG_AUTHOR_IDENTITY_CHANGED_V1 = "author_identity_changed_v1";
+        public static final String CONSUMER_GROUP_BOOK_PROFILE = "group-book-user-profile-projection";
+        public static final String CONSUMER_GROUP_BOOK_AUTHOR = "group-book-author-identity-projection";
+        public static final String TAG_NOTIFICATION_REQUESTED_V1 = "notification_requested_v1";
+        public static final String CONSUMER_GROUP_USER_NOTIFICATION = "group-user-notification-requested";
+    }
+
     /**
      * 小说信息改变 MQ
      */
@@ -21,15 +39,25 @@ public class AmqpConsts {
          */
         public static final String TAG_UPDATE = "update";
 
+        /** Versioned event carrying a complete search document snapshot. */
+        public static final String TAG_SEARCH_DOCUMENT_V1 = "search_document_v1";
+
+        public static final String TAG_BOOKSHELF_SUMMARY_V1 = "bookshelf_summary_v1";
+
         /**
          * 消息 Tag: 章节更新（用于推送通知）
          */
         public static final String TAG_CHAPTER_UPDATE = "chapter_update";
 
+        public static final String TAG_CHAPTER_PUBLISHED_V1 = "chapter_published_v1";
+
         /**
          * 消费者组 - ES 同步
          */
         public static final String CONSUMER_GROUP_ES = "group-book-es-sync";
+
+        public static final String CONSUMER_GROUP_BOOKSHELF_PROJECTION = "group-user-bookshelf-projection";
+        public static final String CONSUMER_GROUP_CHAPTER_NOTIFICATION = "group-user-chapter-notification-v1";
 
     }
 

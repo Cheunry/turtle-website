@@ -1,0 +1,279 @@
+version: '3.8'
+
+services:
+  novel-redis:
+    container_name: novel-redis
+    image: redis:${REDIS_VERSION}
+    restart: always
+    hostname: novel-redis
+    command: redis-server --save 60 1 --loglevel warning --requirepass "${REDIS_PASSWORD}" --replicaof no one
+    ports:
+      - "52580:6379"
+    networks:
+      - common-network
+
+  # 1. 配置助手容器 (保持不变，这部分写得很好)
+  novel-elasticsearch-setup:
+    container_name: novel-elasticsearch-setup
+    image: elasticsearch:${ELASTIC_VERSION}
+    hostname: novel-elasticsearch-setup
+    user: "0"
+    command: >
+      bash -c '
+        echo "Waiting for Elasticsearch availability";
+        until curl -s http://novel-elasticsearch:9200 | grep -q "missing authentication credentials"; do sleep 5; done;
+        echo "Setting kibana_system password";
+        until curl -s -X POST -u "elastic:${ELASTIC_PASSWORD}" -H "Content-Type: application/json" http://novel-elasticsearch:9200/_security/user/kibana_system/_password -d "{\"password\":\"${KIBANA_PASSWORD}\"}" | grep -q "^{}"; do sleep 5; done;
+        echo "All done!";
+      '
+    networks:
+      - common-network
+
+  # 2. Elasticsearch 主服务 (优化了 command 和 volumes)
+  novel-elasticsearch:
+    container_name: novel-elasticsearch
+    image: elasticsearch:${ELASTIC_VERSION}
+    restart: unless-stopped
+    hostname: novel-elasticsearch
+    environment:
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+      - discovery.type=single-node
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - xpack.security.http.ssl.enabled=false
+    ports:
+      - "52578:9200"
+    volumes:
+      - ../volumes/elasticsearch/certs:/usr/share/elasticsearch/config/certs
+      - ../volumes/elasticsearch/data:/usr/share/elasticsearch/data
+      # [新增] 持久化插件目录，避免重启容器后插件丢失或重复下载
+      - ../volumes/elasticsearch/plugins:/usr/share/elasticsearch/plugins
+    networks:
+      - common-network
+    # [新增] 健康检查，让 Kibana 能更精准地知道 ES 何时就绪
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200 | grep -q 'missing authentication credentials'"]
+      interval: 10s
+      timeout: 10s
+      retries: 120
+    command: >
+      /bin/bash -c "
+        # 安装 IK 插件 (注意版本号要与 ELASTIC_VERSION 一致)
+        elasticsearch-plugin install -b https://get.infini.cloud/elasticsearch/analysis-ik/8.10.4 &&
+      
+        # 确保 ES 进程能正常启动，这是官方 Docker 镜像的入口点
+        /usr/local/bin/docker-entrypoint.sh
+      "
+
+  # 3. Kibana 服务
+  novel-kibana:
+    container_name: novel-kibana
+    image: kibana:${KIBANA_VERSION}
+    restart: always
+    hostname: novel-kibana
+    environment:
+      ELASTICSEARCH_HOSTS: http://novel-elasticsearch:9200
+      ELASTICSEARCH_USERNAME: kibana_system
+      ELASTICSEARCH_PASSWORD: ${KIBANA_PASSWORD}
+      ELASTICSEARCH_SSL_VERIFICATIONMODE: none
+      I18N_LOCALE: zh-CN # [建议] 开启中文界面
+    ports:
+      - "52579:5601"
+    depends_on:
+      novel-elasticsearch:
+        condition: service_healthy # [修改] 等待 ES 健康检查通过后再启动
+    networks:
+      - common-network
+
+  #------------------rocket mq----------------------#
+  # 1. NameServer [Port: 9876]
+  novel-rocketmq-namesrv:
+    image: apache/rocketmq:4.9.4
+    container_name: novel-rocketmq-namesrv
+    ports:
+      - "9876:9876"
+    command: sh mqnamesrv
+    environment:
+      - JAVA_OPTS=-Xms512m -Xmx512m
+    networks:
+      - common-network
+
+  # 2. Broker [Port: 10911, 10909]
+  novel-rocketmq-broker:
+    image: apache/rocketmq:4.9.4
+    container_name: novel-rocketmq-broker
+    ports:
+      - "10911:10911" # 核心监听端口
+      - "10909:10909" # VIP/FastRemoting 端口
+    environment:
+      - NAMESRV_ADDR=novel-rocketmq-namesrv:9876
+    volumes:
+      - ./broker.conf:/home/rocketmq/rocketmq-4.9.4/conf/broker.conf
+      - ./data/rocketmq/logs:/root/logs
+      - ./data/rocketmq/store:/root/store
+    depends_on:
+      - novel-rocketmq-namesrv
+    networks:
+      - common-network
+    command: >
+      /usr/lib/jvm/java-1.8.0-openjdk-1.8.0.332.b09-1.el7_9.x86_64/bin/java
+      -server
+      -Xms512m -Xmx512m -Xmn256m
+      -XX:+UseG1GC
+      -XX:G1HeapRegionSize=16m
+      -XX:MaxDirectMemorySize=512m
+      -Djava.ext.dirs=/usr/lib/jvm/java-1.8.0-openjdk-1.8.0.332.b09-1.el7_9.x86_64/jre/lib/ext:/home/rocketmq/rocketmq-4.9.4/bin/../lib
+      -cp .:/home/rocketmq/rocketmq-4.9.4/bin/../conf
+      org.apache.rocketmq.broker.BrokerStartup
+      -n novel-rocketmq-namesrv:9876
+      -c /home/rocketmq/rocketmq-4.9.4/conf/broker.conf
+
+
+  # 3. Dashboard 控制台(已经转移到新服务器Turtle_Analysis)
+  novel-rocketmq-dashboard:
+    image: apacherocketmq/rocketmq-dashboard:latest
+    container_name: novel-rocketmq-dashboard
+    ports:
+      - "52581:8082"
+    environment:
+      - JAVA_OPTS=-Drocketmq.namesrv.addr=novel-rocketmq-namesrv:9876 -Xmx256m -Xms256m
+    depends_on:
+      - novel-rocketmq-namesrv
+    networks:
+      - common-network
+
+
+  novel-nacos-server:
+    container_name: novel-nacos-server
+    image: nacos/nacos-server:${NACOS_VERSION}
+    restart: always
+    hostname: novel-nacos-server
+    environment:
+      - PREFER_HOST_MODE=hostname
+      - MODE=standalone
+      - SPRING_DATASOURCE_PLATFORM=mysql
+      - MYSQL_SERVICE_HOST=mysql
+      - MYSQL_SERVICE_DB_NAME=nacos
+      - MYSQL_SERVICE_PORT=3306
+      - MYSQL_SERVICE_USER=nacos
+      - MYSQL_SERVICE_PASSWORD=${MYSQL_PASSWORD_NACOS}
+      - MYSQL_SERVICE_DB_PARAM=characterEncoding=utf8&connectTimeout=1000&socketTimeout=3000&autoReconnect=true&useSSL=false&allowPublicKeyRetrieval=true
+      - NACOS_AUTH_IDENTITY_KEY=turtle
+      - NACOS_AUTH_IDENTITY_VALUE=15866087604Wqq..
+      - NACOS_AUTH_TOKEN=SecretKey012345678901234567890123456789012345678901234567890123456789
+      - NACOS_CORE_CONFIG_ENCRYPTION_PLUGIN_AES_SECRET_KEY=bengbengbingshibendanxiaobiezuicongming577521
+      - JVM_XMS=125M
+      - JVM_XMX=125M
+      - JVM_XMN=50M
+      - JVM_MS=50M
+      - JVM_MMS=50M
+    ports:
+      - "52582:8848"
+      - "53582:9848"
+    networks:
+      - common-network
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -s -I http://localhost:8848 | grep -q 'HTTP/1.1 404'",
+        ]
+      interval: 30s
+      timeout: 2s
+      retries: 120
+
+    #------------------SkyWalking + BanyanDB----------------------#
+  # 1. BanyanDB 存储后端 (已经转移到新服务器Turtle_Analysis)
+  novel-banyandb:
+    image: apache/skywalking-banyandb:0.5.0
+    container_name: novel-banyandb
+    restart: always
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - "17912:17912"
+      - "17913:17913"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      # 持久化数据，防止容器重启丢失历史数据
+      # 宿主机路径 (根据 volumes 目录结构调整) : 容器内路径
+      - ../volumes/skywalking/banyandb-data/measure:/tmp/measure
+      - ../volumes/skywalking/banyandb-data/metadata:/tmp/metadata
+      - ../volumes/skywalking/banyandb-data/stream:/tmp/stream
+    networks:
+      - common-network
+    command: standalone
+
+  # 2. SkyWalking OAP 服务端 (已经转移到新服务器Turtle_Analysis)
+  novel-skywalking-oap:
+    image: apache/skywalking-oap-server:9.7.0
+    container_name: novel-skywalking-oap
+    restart: always
+    depends_on:
+      - novel-banyandb
+    ports:
+      - "11800:11800"
+      - "12800:12800"
+    environment:
+      - SW_STORAGE=banyandb
+      - SW_STORAGE_BANYANDB_TARGETS=novel-banyandb:17912
+      - SW_HEALTH_CHECKER=default
+      - SW_TELEMETRY=prometheus
+      - TZ=Asia/Shanghai
+      # 数据保留策略（防止数据无限累积导致内存不足）
+      # SW_CORE_METRICS_DATA_TTL是指标数据，SW_CORE_RECORD_DATA_TTL是链路数据
+      - SW_CORE_RECORD_DATA_TTL=2
+      - SW_CORE_METRICS_DATA_TTL=2
+      - JAVA_OPTS=-Xms1024m -Xmx1600m -XX:+UseG1GC -XX:MaxGCPauseMillis=200
+    deploy:
+      resources:
+        limits:
+          memory: 2048M
+    networks:
+      - common-network
+
+  # 3. SkyWalking UI 界面 (已经转移到新服务器Turtle_Analysis)
+  novel-skywalking-ui:
+    image: apache/skywalking-ui:9.7.0
+    container_name: novel-skywalking-ui
+    restart: always
+    depends_on:
+      - novel-skywalking-oap
+    ports:
+      - "52584:8080"
+    environment:
+      - SW_OAP_ADDRESS=http://novel-skywalking-oap:12800
+      - TZ=Asia/Shanghai
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - common-network
+
+  # xxljob (已经转移到新服务器Turtle_Analysis)
+  novel-xxl-job-admin:
+    container_name: novel-xxl-job-admin
+    image: xuxueli/xxl-job-admin:${XXLJOB_VERSION}
+    restart: always
+    hostname: novel-xxl-job-admin
+    environment:
+      - PARAMS=--spring.datasource.url=jdbc:mysql://mysql:3306/xxl_job?useUnicode=true&characterEncoding=UTF-8&autoReconnect=true&serverTimezone=Asia/Shanghai --spring.datasource.username=xxl_job --spring.datasource.password=${MYSQL_XXL_JOB_PASSWORD} --xxl.job.accessToken=${XXLJOB_ACCESSTOKEN} --spring.datasource.hikari.maximum-pool-size=5 --spring.datasource.hikari.minimum-idle=2
+      - JAVA_OPTS=-Xmx512m
+    volumes:
+      - ../volumes/xxl-job-admin/data/applogs:/data/applogs
+    ports:
+      - "52583:8080"
+    # depends_on:
+    #   - mysql
+    # 因为mysql早就好了，不依赖也没事，
+    # 这里的depend_on是为了检查安装顺序而写的，意思是mysql安装好了xxl-job-admin才可以安装
+    networks:
+      - common-network
+
+networks:
+  common-network:
+    external: true
+    name: common-network

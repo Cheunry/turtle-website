@@ -4,12 +4,14 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.novel.ai.dto.req.CoverImageAsyncSubmitReqDto;
 import com.novel.ai.dto.resp.ImageGenJobStatusRespDto;
 import com.novel.ai.dto.resp.ImageGenJobSubmitRespDto;
+import com.novel.ai.contract.event.AiJobFailedV1;
 import com.novel.ai.image.exception.ImageGenerationException;
 import com.novel.ai.service.ImageService;
+import com.novel.common.constant.AmqpConsts;
 import com.novel.common.constant.ErrorCodeEnum;
+import com.novel.common.event.EventEnvelope;
 import com.novel.common.resp.RestResp;
-import com.novel.user.dto.req.CoverGenerationFailedReqDto;
-import com.novel.user.feign.AuthorFeign;
+import com.novel.config.event.OutboxService;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -37,7 +39,7 @@ public class ImageAsyncGenerationService {
     private final ImageService imageService;
     @Qualifier("imageGenerationExecutor")
     private final ThreadPoolTaskExecutor imageGenerationExecutor;
-    private final AuthorFeign authorFeign;
+    private final OutboxService outboxService;
     private final MeterRegistry meterRegistry;
 
     public RestResp<ImageGenJobSubmitRespDto> submit(String prompt) {
@@ -137,20 +139,14 @@ public class ImageAsyncGenerationService {
 
     private void notifyGenerationFailed(String jobId, String failureReason) {
         imageJobRedisStore.readSubmitRequest(jobId).ifPresentOrElse(submitReq -> {
-            CoverGenerationFailedReqDto dto = new CoverGenerationFailedReqDto();
-            dto.setAuthorId(submitReq.getAuthorId());
-            dto.setRequestId(submitReq.getRequestId());
-            dto.setJobId(jobId);
-            dto.setFailureReason(failureReason);
-
-            RestResp<Void> r = authorFeign.notifyCoverGenerationFailed(dto);
-            if (!r.isOk()) {
-                log.error("异步生图失败回调未成功 jobId={}, authorId={}, requestId={}, msg={}",
-                        jobId, dto.getAuthorId(), dto.getRequestId(), r.getMessage());
-            } else {
-                log.info("异步生图失败回调已发送 jobId={}, authorId={}, requestId={}",
-                        jobId, dto.getAuthorId(), dto.getRequestId());
-            }
+            AiJobFailedV1 payload = new AiJobFailedV1(jobId, submitReq.getRequestId(),
+                    submitReq.getAuthorId(), "IMAGE_GENERATION_FAILED", failureReason, java.time.Instant.now());
+            EventEnvelope<AiJobFailedV1> event = EventEnvelope.create(AiJobFailedV1.TYPE,
+                    "novel-ai-service", "AiImageJob", jobId, 1L, null, payload);
+            outboxService.append(AmqpConsts.AiDomainMq.TOPIC + ":"
+                    + AmqpConsts.AiDomainMq.TAG_JOB_FAILED_V1, event);
+            log.info("异步生图失败事件已写入 Outbox jobId={}, authorId={}, billingTransactionId={}",
+                    jobId, submitReq.getAuthorId(), submitReq.getRequestId());
         }, () -> log.error("异步生图失败但缺少提交上下文，无法发送失败回调 jobId={}", jobId));
     }
 

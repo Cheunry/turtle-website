@@ -2,7 +2,7 @@ package com.novel.ai.agent.book.step;
 
 import com.novel.ai.agent.book.BookAuditContext;
 import com.novel.ai.agent.core.StepResult;
-import com.novel.book.dto.req.BookAuditReqDto;
+import com.novel.ai.audit.dto.BookAuditReqDto;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;

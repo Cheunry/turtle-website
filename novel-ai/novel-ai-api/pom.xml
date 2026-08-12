@@ -9,7 +9,7 @@
         <version>1.0.0-SNAPSHOT</version>
     </parent>
 
-    <artifactId>novel-ai-api</artifactId>
+    <artifactId>novel-ai-contract</artifactId>
     <dependencies>
         <dependency>
             <groupId>io.swagger.core.v3</groupId>
@@ -30,15 +30,6 @@
             <artifactId>novel-common</artifactId>
         </dependency>
 
-        <dependency>
-            <groupId>com.novel</groupId>
-            <artifactId>novel-book-api</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>org.springframework.cloud</groupId>
-            <artifactId>spring-cloud-openfeign-core</artifactId>
-        </dependency>
     </dependencies>
 
 

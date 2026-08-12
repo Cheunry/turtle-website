@@ -22,7 +22,12 @@
 
         <dependency>
             <groupId>com.novel</groupId>
-            <artifactId>novel-book-api</artifactId>
+            <artifactId>novel-book-contract</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.novel</groupId>
+            <artifactId>novel-book-client</artifactId>
             <version>${project.version}</version>
         </dependency>
 

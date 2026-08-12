@@ -7,7 +7,7 @@ import com.novel.ai.dto.resp.TextPolishRespDto;
 import com.novel.ai.ratelimit.AiRateLimitScene;
 import com.novel.ai.ratelimit.annotation.AiRateLimit;
 import com.novel.ai.service.ImageGenerationGate;
-import com.novel.book.dto.req.BookCoverReqDto;
+import com.novel.ai.dto.req.BookCoverReqDto;
 import com.novel.common.resp.RestResp;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;

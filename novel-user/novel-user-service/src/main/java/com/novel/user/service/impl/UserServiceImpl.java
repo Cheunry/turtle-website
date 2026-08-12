@@ -3,7 +3,6 @@ package com.novel.user.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
-import com.novel.book.dto.resp.BookInfoRespDto;
 import com.novel.common.auth.JwtService;
 import com.novel.common.constant.*;
 import com.novel.common.resp.RestResp;
@@ -21,11 +20,11 @@ import com.novel.user.dto.resp.UserBookshelfRespDto;
 import com.novel.user.dto.resp.UserInfoRespDto;
 import com.novel.user.dto.resp.UserLoginRespDto;
 import com.novel.user.dto.resp.UserRegisterRespDto;
-import com.novel.user.feign.BookFeignManager;
 import com.novel.user.service.CacheService;
 import com.novel.user.service.TokenBlacklistService;
 import com.novel.user.service.UserService;
 import com.novel.user.service.AuthorService;
+import com.novel.user.mq.UserProjectionEventPublisher;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -34,6 +33,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.util.DigestUtils;
 
 import java.nio.charset.StandardCharsets;
@@ -57,10 +57,11 @@ public class UserServiceImpl implements UserService {
     private final CacheService cacheService;
 
     private final UserBookshelfMapper userBookshelfMapper;
-    private final BookFeignManager bookFeignManager;
+    private final JdbcTemplate jdbcTemplate;
     private final JwtService jwtService;
     private final TokenBlacklistService tokenBlacklistService;
     private final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+    private final UserProjectionEventPublisher projectionEventPublisher;
 
     public UserServiceImpl(UserInfoMapper userInfoMapper,
                            UserFeedbackMapper userFeedbackMapper,
@@ -68,22 +69,25 @@ public class UserServiceImpl implements UserService {
                            StringRedisTemplate stringRedisTemplate,
                            AuthorService authorService,
                            UserBookshelfMapper userBookshelfMapper,
-                           BookFeignManager bookFeignManager,
+                           JdbcTemplate jdbcTemplate,
                            CacheService chacheService,
                            JwtService jwtService,
-                           TokenBlacklistService tokenBlacklistService) {
+                           TokenBlacklistService tokenBlacklistService,
+                           UserProjectionEventPublisher projectionEventPublisher) {
         this.userInfoMapper = userInfoMapper;
         this.userFeedbackMapper = userFeedbackMapper;
         this.redisTemplate = redisTemplate;
         this.stringRedisTemplate = stringRedisTemplate;
         this.cacheService = chacheService;
         this.userBookshelfMapper = userBookshelfMapper;
-        this.bookFeignManager = bookFeignManager;
+        this.jdbcTemplate = jdbcTemplate;
         this.jwtService = jwtService;
         this.tokenBlacklistService = tokenBlacklistService;
+        this.projectionEventPublisher = projectionEventPublisher;
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public RestResp<UserRegisterRespDto> register(UserRegisterReqDto dto) {
         // 校验图形验证码是否正确
         if (!imgVerifyCodeOk(dto.getSessionId(), dto.getVelCode())) {
@@ -110,6 +114,7 @@ public class UserServiceImpl implements UserService {
         userInfo.setUpdateTime(LocalDateTime.now());
         userInfo.setSalt("0"); // BCrypt不需要单独的salt字段，但保留字段以保持兼容性
         userInfoMapper.insert(userInfo);
+        projectionEventPublisher.userProfileChanged(userInfo);
 
         // 删除验证码
         removeImgVerifyCode(dto.getSessionId());
@@ -227,6 +232,7 @@ public class UserServiceImpl implements UserService {
         updateWrapper.set(UserInfo::getUpdateTime, LocalDateTime.now());
 
         userInfoMapper.update(null, updateWrapper);
+        projectionEventPublisher.userProfileChanged(userInfoMapper.selectById(dto.getUserId()));
 
         // 清除用户信息缓存，确保下次查询获取最新数据
         cacheService.evictUserInfoCache(dto.getUserId());
@@ -422,29 +428,29 @@ public class UserServiceImpl implements UserService {
         }
 
         List<Long> bookIds = userBookshelves.stream().map(UserBookshelf::getBookId).toList();
-        // 使用专门的方法获取所有书籍（包括未审核通过的），用于书架显示
-        RestResp<List<BookInfoRespDto>> bookInfoResp = bookFeignManager.listBookInfoByIdsForBookshelf(bookIds);
-
-        if (bookInfoResp == null || bookInfoResp.getData() == null) {
-            return RestResp.ok(Collections.emptyList());
-        }
-
-        Map<Long, BookInfoRespDto> bookInfoMap = bookInfoResp.getData().stream()
-                .collect(Collectors.toMap(BookInfoRespDto::getId, Function.identity()));
+        String placeholders = String.join(",", Collections.nCopies(bookIds.size(), "?"));
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
+                SELECT book_id,book_name,pic_url,author_name,first_chapter_num,audit_status
+                FROM user_book_summary_projection
+                WHERE deleted=0 AND book_id IN (""" + placeholders + ")", bookIds.toArray());
+        Map<Long, Map<String, Object>> bookInfoMap = rows.stream().collect(Collectors.toMap(
+                row -> ((Number) row.get("book_id")).longValue(), Function.identity()));
 
         return RestResp.ok(userBookshelves.stream().map(v -> {
-            BookInfoRespDto bookInfo = bookInfoMap.get(v.getBookId());
+            Map<String, Object> bookInfo = bookInfoMap.get(v.getBookId());
             if (bookInfo == null) {
                 return null;
             }
             return UserBookshelfRespDto.builder()
                     .bookId(v.getBookId())
-                    .bookName(bookInfo.getBookName())
-                    .picUrl(bookInfo.getPicUrl())
-                    .authorName(bookInfo.getAuthorName())
-                    .firstChapterNum(bookInfo.getFirstChapterNum() == null ? 1  :  bookInfo.getFirstChapterNum())
+                    .bookName((String) bookInfo.get("book_name"))
+                    .picUrl((String) bookInfo.get("pic_url"))
+                    .authorName((String) bookInfo.get("author_name"))
+                    .firstChapterNum(bookInfo.get("first_chapter_num") == null ? 1
+                            : ((Number) bookInfo.get("first_chapter_num")).intValue())
                     .preChapterNum(v.getPreChapterNum())
-                    .auditStatus(bookInfo.getAuditStatus() != null ? bookInfo.getAuditStatus() : 0) // 包含审核状态
+                    .auditStatus(bookInfo.get("audit_status") == null ? 0
+                            : ((Number) bookInfo.get("audit_status")).intValue())
                     .build();
         }).filter(Objects::nonNull).toList());
     }
@@ -475,4 +481,3 @@ public class UserServiceImpl implements UserService {
 
 
 }
-

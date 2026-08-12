@@ -4,7 +4,7 @@ import com.novel.ai.agent.chapter.ChapterAuditContext;
 import com.novel.ai.agent.core.StepResult;
 import com.novel.ai.config.NovelAiLearningAuditProperties;
 import com.novel.ai.sensitive.SensitiveWordMatcher;
-import com.novel.book.dto.req.ChapterAuditReqDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;

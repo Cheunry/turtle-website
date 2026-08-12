@@ -5,11 +5,11 @@ import com.novel.ai.dto.resp.AuditRuleRespDto;
 import com.novel.ai.dto.req.TextPolishReqDto;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import com.novel.ai.dto.resp.TextPolishRespDto;
-import com.novel.book.dto.req.BookAuditReqDto;
-import com.novel.book.dto.req.BookCoverReqDto;
-import com.novel.book.dto.req.ChapterAuditReqDto;
-import com.novel.book.dto.resp.BookAuditRespDto;
-import com.novel.book.dto.resp.ChapterAuditRespDto;
+import com.novel.ai.audit.dto.BookAuditReqDto;
+import com.novel.ai.dto.req.BookCoverReqDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
+import com.novel.ai.audit.dto.BookAuditRespDto;
+import com.novel.ai.audit.dto.ChapterAuditRespDto;
 import com.novel.common.resp.RestResp;
 
 public interface TextService {

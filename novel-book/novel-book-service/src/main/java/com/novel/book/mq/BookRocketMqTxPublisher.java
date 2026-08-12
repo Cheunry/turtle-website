@@ -24,6 +24,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public class BookRocketMqTxPublisher {
 
     private final RocketMQTemplate rocketMQTemplate;
+    private final BookSearchDocumentEventPublisher searchDocumentEventPublisher;
 
     /**
      * 删除章节：本地删库与 topic-book-change 半消息同事务提交。
@@ -35,7 +36,11 @@ public class BookRocketMqTxPublisher {
                     destination,
                     MessageBuilder.withPayload(dto.getBookId()).build(),
                     dto);
-            return toRestResp(result, "删除章节");
+            RestResp<Void> response = toRestResp(result, "删除章节");
+            if (response.isOk()) {
+                searchDocumentEventPublisher.publishUpsertAfterCommit(dto.getBookId());
+            }
+            return response;
         } catch (Exception e) {
             log.error("事务消息发送失败（删除章节）, bookId={}", dto.getBookId(), e);
             return RestResp.fail(ErrorCodeEnum.SYSTEM_ERROR);
@@ -46,11 +51,11 @@ public class BookRocketMqTxPublisher {
      * 删除书籍：本地删库与 topic-book-change 半消息同事务提交。
      */
     public RestResp<Void> sendDeleteBookInTransaction(BookDelReqDto dto) {
-        String destination = AmqpConsts.BookChangeMq.TOPIC + ":" + AmqpConsts.BookChangeMq.TAG_UPDATE;
+        String destination = AmqpConsts.BookChangeMq.TOPIC + ":" + AmqpConsts.BookChangeMq.TAG_SEARCH_DOCUMENT_V1;
         try {
             TransactionSendResult result = rocketMQTemplate.sendMessageInTransaction(
                     destination,
-                    MessageBuilder.withPayload(dto.getBookId()).build(),
+                    MessageBuilder.withPayload(searchDocumentEventPublisher.buildDelete(dto.getBookId(), System.currentTimeMillis())).build(),
                     dto);
             return toRestResp(result, "删除书籍");
         } catch (Exception e) {

@@ -21,8 +21,7 @@ public class CacheServiceImpl implements CacheService {
 
     private final AuthorInfoMapper authorInfoMapper;
     private final UserInfoMapper userInfoMapper;
-    // 使用Redis缓存管理器（type=2的缓存使用Redis）
-    @Qualifier("typedJsonCacheManager")
+    @Qualifier(CacheConsts.REDIS_CACHE_MANAGER)
     private final CacheManager cacheManager;
 
     // ========== 缓存相关方法 ==========

@@ -1,8 +1,8 @@
 package com.novel.book.service;
 
 import com.novel.book.dao.entity.BookInfo;
-import com.novel.book.dto.mq.BookAuditResultMqDto;
-import com.novel.book.dto.mq.ChapterAuditResultMqDto;
+import com.novel.ai.audit.event.BookAuditResultMqDto;
+import com.novel.ai.audit.event.ChapterAuditResultMqDto;
 import com.novel.common.resp.RestResp;
 
 /**
@@ -38,13 +38,5 @@ public interface BookAuditService {
      * @return 简短原因
      */
     String extractShortReason(String fullReason, java.math.BigDecimal aiConfidence);
-
-    /**
-     * 查询下一批审核经验数据（用于同步到ES向量库）
-     * @param maxId 已查询的最大ID
-     * @return 审核经验数据列表
-     */
-    RestResp<java.util.List<com.novel.book.dto.resp.ContentAuditRespDto>> listNextAuditExperience(Long maxId);
-
 
 }

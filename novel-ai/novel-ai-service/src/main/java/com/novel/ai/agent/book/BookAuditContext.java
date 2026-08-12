@@ -2,8 +2,8 @@ package com.novel.ai.agent.book;
 
 import com.novel.ai.agent.core.AuditContext;
 import com.novel.ai.model.AuditDecisionAiOutput;
-import com.novel.book.dto.req.BookAuditReqDto;
-import com.novel.book.dto.resp.BookAuditRespDto;
+import com.novel.ai.audit.dto.BookAuditReqDto;
+import com.novel.ai.audit.dto.BookAuditRespDto;
 import lombok.Getter;
 import lombok.Setter;
 

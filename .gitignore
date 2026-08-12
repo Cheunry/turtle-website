@@ -61,5 +61,9 @@ logs/
 doc/docker/
 **/doc/docker/
 
-turtle-images.tar
+/deployment/docker/artifacts/*.tar
 /nacos
+
+/.cursor
+/.workbuddy
+/.codebuddy

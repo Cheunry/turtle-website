@@ -1,0 +1,4 @@
+**
+!novel-gateway/
+!novel-gateway/target/
+!novel-gateway/target/*.jar

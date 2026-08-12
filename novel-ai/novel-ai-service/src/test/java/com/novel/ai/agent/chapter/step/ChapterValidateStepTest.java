@@ -2,7 +2,7 @@ package com.novel.ai.agent.chapter.step;
 
 import com.novel.ai.agent.chapter.ChapterAuditContext;
 import com.novel.ai.agent.core.StepResult;
-import com.novel.book.dto.req.ChapterAuditReqDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;

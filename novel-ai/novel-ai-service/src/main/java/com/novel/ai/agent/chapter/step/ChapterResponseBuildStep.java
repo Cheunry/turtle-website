@@ -4,8 +4,8 @@ import com.novel.ai.agent.chapter.ChapterAuditContext;
 import com.novel.ai.agent.chapter.support.ChapterSegmentMerger;
 import com.novel.ai.agent.core.AuditStep;
 import com.novel.ai.agent.core.StepResult;
-import com.novel.book.dto.req.ChapterAuditReqDto;
-import com.novel.book.dto.resp.ChapterAuditRespDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
+import com.novel.ai.audit.dto.ChapterAuditRespDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 

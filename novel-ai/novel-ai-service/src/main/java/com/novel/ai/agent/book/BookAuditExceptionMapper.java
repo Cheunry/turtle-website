@@ -2,7 +2,7 @@ package com.novel.ai.agent.book;
 
 import com.novel.ai.agent.core.AbstractAuditExceptionMapper;
 import com.novel.ai.agent.core.AuditErrorClassifier;
-import com.novel.book.dto.resp.BookAuditRespDto;
+import com.novel.ai.audit.dto.BookAuditRespDto;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;

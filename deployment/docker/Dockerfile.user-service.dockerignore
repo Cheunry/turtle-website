@@ -1,0 +1,5 @@
+**
+!novel-user/
+!novel-user/novel-user-service/
+!novel-user/novel-user-service/target/
+!novel-user/novel-user-service/target/*.jar

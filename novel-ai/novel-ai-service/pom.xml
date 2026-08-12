@@ -28,17 +28,7 @@
 
         <dependency>
             <groupId>com.novel</groupId>
-            <artifactId>novel-ai-api</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>com.novel</groupId>
-            <artifactId>novel-book-api</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>com.novel</groupId>
-            <artifactId>novel-user-api</artifactId>
+            <artifactId>novel-ai-contract</artifactId>
         </dependency>
 
         <dependency>

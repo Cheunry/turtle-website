@@ -9,7 +9,7 @@ import com.novel.ai.config.NovelAiLearningAuditProperties;
 import com.novel.ai.model.AuditDecisionAiOutput;
 import com.novel.ai.prompt.NovelAiPromptKey;
 import com.novel.ai.prompt.NovelAiPromptLoader;
-import com.novel.book.dto.req.BookAuditReqDto;
+import com.novel.ai.audit.dto.BookAuditReqDto;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.converter.BeanOutputConverter;

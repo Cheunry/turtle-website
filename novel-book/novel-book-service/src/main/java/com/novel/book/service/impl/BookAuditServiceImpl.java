@@ -9,20 +9,23 @@ import com.novel.book.dao.entity.ContentAudit;
 import com.novel.book.dao.mapper.BookChapterMapper;
 import com.novel.book.dao.mapper.BookInfoMapper;
 import com.novel.book.dao.mapper.ContentAuditMapper;
-import com.novel.book.dto.mq.BookAuditResultMqDto;
-import com.novel.book.dto.mq.BookChapterUpdateDto;
-import com.novel.book.dto.mq.ChapterAuditResultMqDto;
-import com.novel.book.dto.resp.BookAuditRespDto;
-import com.novel.book.dto.resp.ChapterAuditRespDto;
-import com.novel.book.feign.UserFeignManager;
+import com.novel.ai.audit.event.BookAuditResultMqDto;
+import com.novel.book.contract.event.ChapterPublishedV1;
+import com.novel.ai.audit.event.ChapterAuditResultMqDto;
+import com.novel.ai.audit.dto.BookAuditRespDto;
+import com.novel.ai.audit.dto.ChapterAuditRespDto;
+import com.novel.user.contract.event.NotificationRequestedV1;
 import com.novel.book.service.BookAuditService;
 import com.novel.book.service.BookExistBloomService;
+import com.novel.book.mq.BookSearchDocumentEventPublisher;
+import com.novel.ai.contract.event.AuditExperienceUpsertRequestedV1;
 import com.novel.common.constant.AmqpConsts;
 import com.novel.common.constant.CacheConsts;
 import com.novel.common.constant.DatabaseConsts;
 import com.novel.common.constant.ErrorCodeEnum;
 import com.novel.common.resp.RestResp;
-import com.novel.user.dto.req.MessageSendReqDto;
+import com.novel.common.event.EventEnvelope;
+import com.novel.config.event.OutboxService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
@@ -35,12 +38,8 @@ import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import com.novel.ai.feign.AiFeign;
-import com.novel.ai.dto.req.AuditRuleReqDto;
-import com.novel.ai.dto.resp.AuditRuleRespDto;
 import java.util.List;
 import java.util.Objects;
-import java.util.stream.Collectors;
 
 /**
  * 书籍审核服务实现类（包含AI审核和人工审核）
@@ -54,10 +53,10 @@ public class BookAuditServiceImpl implements BookAuditService {
     private final BookChapterMapper bookChapterMapper;
     private final ContentAuditMapper contentAuditMapper;
     private final RocketMQTemplate rocketMQTemplate; // 添加MQ依赖
-    private final UserFeignManager userFeignManager; // 添加用户服务依赖，用于发送消息
     private final StringRedisTemplate stringRedisTemplate; // 添加Redis依赖，用于清除缓存
-    private final AiFeign aiFeign; // 添加AI服务依赖，用于提取审核规则
+    private final OutboxService outboxService;
     private final BookExistBloomService bookExistBloomService;
+    private final BookSearchDocumentEventPublisher searchDocumentEventPublisher;
 
     /**
      * AI审核置信度阈值，低于此值需要人工审核
@@ -585,41 +584,20 @@ public class BookAuditServiceImpl implements BookAuditService {
         final Long contentAuditRowId = audit.getId();
         final String contentTextSnapshot = audit.getContentText();
         
-        // 异步调用 AI 提取审核规则
-        if (contentTextSnapshot != null && !contentTextSnapshot.trim().isEmpty()) {
-            java.util.concurrent.CompletableFuture.runAsync(() -> {
-                try {
-                    log.info("开始异步提取审核规则，auditId: {}", auditId);
-                    AuditRuleReqDto ruleReq = new AuditRuleReqDto();
-                    ruleReq.setContentText(contentTextSnapshot);
-                    ruleReq.setAuditStatus(auditStatus);
-                    ruleReq.setAuditReason(auditReason);
-                    
-                    RestResp<AuditRuleRespDto> ruleResp = aiFeign.extractAuditRule(ruleReq);
-                    if (ruleResp.isOk() && ruleResp.getData() != null) {
-                        AuditRuleRespDto ruleData = ruleResp.getData();
-                        
-                        // 更新回数据库
-                        ContentAudit updateRuleAudit = new ContentAudit();
-                        updateRuleAudit.setViolationLabel(ruleData.getViolationLabel());
-                        updateRuleAudit.setKeySnippet(ruleData.getKeySnippet());
-                        updateRuleAudit.setAuditRule(ruleData.getAuditRule());
-                        
-                        QueryWrapper<ContentAudit> ruleUpdateWrapper = new QueryWrapper<>();
-                        ruleUpdateWrapper.eq("id", contentAuditRowId);
-                        contentAuditMapper.update(updateRuleAudit, ruleUpdateWrapper);
-                        
-                        log.info("异步提取审核规则成功，auditId: {}, label: {}", auditId, ruleData.getViolationLabel());
-                    } else {
-                        log.warn("异步提取审核规则失败，auditId: {}, 响应: {}", auditId, ruleResp.getMessage());
-                    }
-                } catch (Exception e) {
-                    log.error("异步提取审核规则异常，auditId: {}", auditId, e);
-                }
-            });
-        }
-        
         contentAuditMapper.updateById(audit);
+
+        if (contentTextSnapshot != null && !contentTextSnapshot.isBlank()) {
+            AuditExperienceUpsertRequestedV1 payload = new AuditExperienceUpsertRequestedV1(
+                    contentAuditRowId, auditStatus, contentTextSnapshot, auditReason,
+                    audit.getViolationLabel(), audit.getKeySnippet(), audit.getAuditRule(),
+                    audit.getAiConfidence() == null ? null : audit.getAiConfidence().doubleValue(),
+                    DATA_SOURCE_BOOK_INFO.equals(audit.getDataSource()) ? "book" : "chapter",
+                    audit.getDataSourceId(), 1L, java.time.Instant.now());
+            outboxService.append(AmqpConsts.AiDomainMq.TOPIC + ":"
+                            + AmqpConsts.AiDomainMq.TAG_AUDIT_EXPERIENCE_UPSERT_V1,
+                    EventEnvelope.create(AuditExperienceUpsertRequestedV1.TYPE, "novel-book-service",
+                            "ContentAudit", String.valueOf(contentAuditRowId), 1L, null, payload));
+        }
 
         // 4. 根据数据来源同步更新对应的业务表
         if (DATA_SOURCE_BOOK_INFO.equals(audit.getDataSource())) {
@@ -923,15 +901,7 @@ public class BookAuditServiceImpl implements BookAuditService {
         if (bookId == null) {
             return;
         }
-        runAfterCommit(() -> {
-            try {
-                String destination = AmqpConsts.BookChangeMq.TOPIC + ":" + AmqpConsts.BookChangeMq.TAG_UPDATE;
-                rocketMQTemplate.convertAndSend(destination, bookId);
-                log.info("书籍变更 MQ 已投递（提交后），bookId: {}", bookId);
-            } catch (Exception e) {
-                log.error("发送书籍变更消息失败，书籍ID: {}", bookId, e);
-            }
-        });
+        searchDocumentEventPublisher.publishUpsertAfterCommit(bookId);
     }
 
     /**
@@ -942,29 +912,17 @@ public class BookAuditServiceImpl implements BookAuditService {
         if (chapter == null || chapter.getId() == null) {
             return;
         }
-        runAfterCommit(() -> {
-            try {
-                BookInfo bi = bookInfoMapper.selectById(chapter.getBookId());
-                if (bi == null) {
-                    return;
-                }
-                BookChapterUpdateDto dto = BookChapterUpdateDto.builder()
-                        .bookId(bi.getId())
-                        .bookName(bi.getBookName())
-                        .authorId(bi.getAuthorId())
-                        .authorName(bi.getAuthorName())
-                        .chapterId(chapter.getId())
-                        .chapterName(chapter.getChapterName())
-                        .chapterNum(chapter.getChapterNum())
-                        .updateTime(LocalDateTime.now())
-                        .build();
-                String destination = AmqpConsts.BookChangeMq.TOPIC + ":" + AmqpConsts.BookChangeMq.TAG_CHAPTER_UPDATE;
-                rocketMQTemplate.convertAndSend(destination, dto);
-                log.info("章节审核通过后已投递订阅更新 MQ，bookId: {}, chapterId: {}", bi.getId(), chapter.getId());
-            } catch (Exception e) {
-                log.error("投递章节订阅更新 MQ 失败，chapterId: {}", chapter.getId(), e);
-            }
-        });
+        BookInfo bi = bookInfoMapper.selectById(chapter.getBookId());
+        if (bi == null) {
+            return;
+        }
+        long version = chapter.getVersion() == null ? 0L : chapter.getVersion().longValue();
+        ChapterPublishedV1 payload = new ChapterPublishedV1(bi.getId(), bi.getBookName(), chapter.getId(),
+                chapter.getChapterNum(), chapter.getChapterName(), bi.getAuthorId(), java.time.Instant.now(), version);
+        outboxService.append(AmqpConsts.BookChangeMq.TOPIC + ":"
+                        + AmqpConsts.BookChangeMq.TAG_CHAPTER_PUBLISHED_V1,
+                EventEnvelope.create(ChapterPublishedV1.TYPE, "novel-book-service", "BookChapter",
+                        String.valueOf(chapter.getId()), version, null, payload));
     }
 
     private static String truncateForContentAuditAuditReason(String reason) {
@@ -1007,51 +965,16 @@ public class BookAuditServiceImpl implements BookAuditService {
             return;
         }
 
-        runAfterCommit(() -> {
-            try {
-                BookInfo bookInfo = bookInfoMapper.selectById(bookId);
-                if (bookInfo == null || bookInfo.getAuthorId() == null) {
-                    log.warn("无法获取书籍信息或作者ID，书籍ID: {}", bookId);
-                    return;
-                }
-
-                String title = isBook ? "您的作品审核通过" : "您的章节审核通过";
-                String content = String.format("恭喜！您的%s《%s》已通过审核，现已上线。",
-                        isBook ? "作品" : "章节", contentName);
-                String link = isBook ? "/author/book/list" : "/author/chapter/list?bookId=" + bookId;
-
-                MessageSendReqDto messageDto = MessageSendReqDto.builder()
-                        .receiverId(bookInfo.getAuthorId())
-                        .receiverType(DatabaseConsts.MessageReceiveTable.RECEIVER_TYPE_AUTHOR)
-                        .title(title)
-                        .content(content)
-                        .type(2)
-                        .link(link)
-                        .busId(bookId)
-                        .busType(isBook ? "BOOK_AUDIT" : "CHAPTER_AUDIT")
-                        .build();
-
-                userFeignManager.sendMessage(messageDto);
-                log.info("审核通过通知已发送（提交后），作者ID: {}, 书籍ID: {}", bookInfo.getAuthorId(), bookId);
-
-                try {
-                    String sseData = String.format(
-                            "{\"title\":\"%s\",\"content\":\"%s\",\"link\":\"%s\",\"busId\":%d,\"busType\":\"%s\",\"timestamp\":%d}",
-                            escapeJsonForSsePayload(title),
-                            escapeJsonForSsePayload(content),
-                            escapeJsonForSsePayload(link),
-                            bookId,
-                            isBook ? "BOOK_AUDIT" : "CHAPTER_AUDIT",
-                            System.currentTimeMillis()
-                    );
-                    userFeignManager.pushNotificationToAuthor(bookInfo.getAuthorId(), "audit_pass", sseData);
-                } catch (Exception e) {
-                    log.warn("推送SSE实时通知失败，作者ID: {}", bookInfo.getAuthorId(), e);
-                }
-            } catch (Exception e) {
-                log.error("发送审核通过消息给作者失败，书籍ID: {}", bookId, e);
-            }
-        });
+        BookInfo bookInfo = bookInfoMapper.selectById(bookId);
+        if (bookInfo == null || bookInfo.getAuthorId() == null) {
+            return;
+        }
+        String title = isBook ? "您的作品审核通过" : "您的章节审核通过";
+        String content = String.format("恭喜！您的%s《%s》已通过审核，现已上线。",
+                isBook ? "作品" : "章节", contentName);
+        appendNotification(bookInfo.getAuthorId(), "audit_pass", title, content,
+                isBook ? "/author/book/list" : "/author/chapter/list?bookId=" + bookId,
+                isBook ? "BOOK_AUDIT" : "CHAPTER_AUDIT", bookId);
     }
 
     /**
@@ -1064,89 +987,29 @@ public class BookAuditServiceImpl implements BookAuditService {
         }
         final String reasonLine = extractShortReason(rawReason, null);
 
-        runAfterCommit(() -> {
-            try {
-                BookInfo bookInfo = bookInfoMapper.selectById(bookId);
-                if (bookInfo == null || bookInfo.getAuthorId() == null) {
-                    log.warn("无法发送审核不通过通知：书籍或作者不存在，书籍ID: {}", bookId);
-                    return;
-                }
-
-                String title = isBook ? "您的作品审核未通过" : "您的章节审核未通过";
-                StringBuilder contentSb = new StringBuilder();
-                contentSb.append("很抱歉，您的").append(isBook ? "作品" : "章节").append("《").append(contentName)
-                        .append("》未通过审核。\n\n原因：").append(reasonLine);
-                if (sensitiveWordHits != null && !sensitiveWordHits.isEmpty()) {
-                    contentSb.append("\n\n违禁词：").append(String.join("、", sensitiveWordHits));
-                }
-                String content = contentSb.toString();
-                String link = isBook ? "/author/book/list" : "/author/chapter/list?bookId=" + bookId;
-
-                MessageSendReqDto messageDto = MessageSendReqDto.builder()
-                        .receiverId(bookInfo.getAuthorId())
-                        .receiverType(DatabaseConsts.MessageReceiveTable.RECEIVER_TYPE_AUTHOR)
-                        .title(title)
-                        .content(content)
-                        .type(2)
-                        .link(link)
-                        .busId(bookId)
-                        .busType(isBook ? "BOOK_AUDIT" : "CHAPTER_AUDIT")
-                        .build();
-
-                userFeignManager.sendMessage(messageDto);
-                log.info("审核不通过通知已发送（提交后），作者ID: {}, 书籍ID: {}", bookInfo.getAuthorId(), bookId);
-
-                try {
-                    String sseData = String.format(
-                            "{\"title\":\"%s\",\"content\":\"%s\",\"link\":\"%s\",\"busId\":%d,\"busType\":\"%s\",\"timestamp\":%d}",
-                            escapeJsonForSsePayload(title),
-                            escapeJsonForSsePayload(content),
-                            escapeJsonForSsePayload(link),
-                            bookId,
-                            isBook ? "BOOK_AUDIT" : "CHAPTER_AUDIT",
-                            System.currentTimeMillis()
-                    );
-                    userFeignManager.pushNotificationToAuthor(bookInfo.getAuthorId(), "audit_reject", sseData);
-                } catch (Exception e) {
-                    log.warn("推送审核不通过 SSE 失败，作者ID: {}", bookInfo.getAuthorId(), e);
-                }
-            } catch (Exception e) {
-                log.error("发送审核不通过消息给作者失败，书籍ID: {}", bookId, e);
-            }
-        });
+        BookInfo bookInfo = bookInfoMapper.selectById(bookId);
+        if (bookInfo == null || bookInfo.getAuthorId() == null) {
+            return;
+        }
+        String title = isBook ? "您的作品审核未通过" : "您的章节审核未通过";
+        StringBuilder content = new StringBuilder("很抱歉，您的").append(isBook ? "作品" : "章节")
+                .append("《").append(contentName).append("》未通过审核。\n\n原因：").append(reasonLine);
+        if (sensitiveWordHits != null && !sensitiveWordHits.isEmpty()) {
+            content.append("\n\n违禁词：").append(String.join("、", sensitiveWordHits));
+        }
+        appendNotification(bookInfo.getAuthorId(), "audit_reject", title, content.toString(),
+                isBook ? "/author/book/list" : "/author/chapter/list?bookId=" + bookId,
+                isBook ? "BOOK_AUDIT" : "CHAPTER_AUDIT", bookId);
     }
 
-    /**
-     * 将字符串嵌入 SSE 的 JSON 负载时对引号与换行转义，避免打断 JSON。
-     */
-    private static String escapeJsonForSsePayload(String s) {
-        if (s == null) {
-            return "";
-        }
-        StringBuilder sb = new StringBuilder(s.length() + 16);
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '\\':
-                    sb.append("\\\\");
-                    break;
-                case '"':
-                    sb.append("\\\"");
-                    break;
-                case '\n':
-                    sb.append("\\n");
-                    break;
-                case '\r':
-                    sb.append("\\r");
-                    break;
-                case '\t':
-                    sb.append("\\t");
-                    break;
-                default:
-                    sb.append(c);
-            }
-        }
-        return sb.toString();
+    private void appendNotification(Long authorId, String type, String title, String content,
+                                    String link, String businessType, Long businessId) {
+        NotificationRequestedV1 payload = new NotificationRequestedV1(null, authorId, type, title,
+                content, link, businessType, String.valueOf(businessId), java.time.Instant.now());
+        outboxService.append(AmqpConsts.UserDomainMq.TOPIC + ":"
+                        + AmqpConsts.UserDomainMq.TAG_NOTIFICATION_REQUESTED_V1,
+                EventEnvelope.create(NotificationRequestedV1.TYPE, "novel-book-service", businessType,
+                        String.valueOf(businessId), 1L, null, payload));
     }
 
     /**
@@ -1202,40 +1065,4 @@ public class BookAuditServiceImpl implements BookAuditService {
         }
     }
 
-    @Override
-    public RestResp<List<com.novel.book.dto.resp.ContentAuditRespDto>> listNextAuditExperience(Long maxId) {
-        QueryWrapper<ContentAudit> queryWrapper = new QueryWrapper<>();
-        queryWrapper.in("audit_status", 1, 2)
-                .eq("is_human_final", 1);
-                
-        if (maxId != null) {
-            queryWrapper.gt("id", maxId);
-        }
-        
-        queryWrapper.orderByAsc("id").last("LIMIT 100");
-        
-        List<ContentAudit> auditList = contentAuditMapper.selectList(queryWrapper);
-        
-        List<com.novel.book.dto.resp.ContentAuditRespDto> respDtoList = auditList.stream()
-                .filter(audit -> audit.getContentText() != null && !audit.getContentText().trim().isEmpty())
-                .map(audit -> {
-            com.novel.book.dto.resp.ContentAuditRespDto dto = new com.novel.book.dto.resp.ContentAuditRespDto();
-            dto.setId(audit.getId());
-            dto.setSourceType(audit.getDataSource());
-            dto.setSourceId(audit.getDataSourceId());
-            dto.setContentText(audit.getContentText());
-            dto.setAiConfidence(audit.getAiConfidence());
-            dto.setAuditStatus(audit.getAuditStatus());
-            dto.setIsHumanFinal(audit.getIsHumanFinal());
-            dto.setAuditReason(audit.getAuditReason());
-            dto.setViolationLabel(audit.getViolationLabel());
-            dto.setKeySnippet(audit.getKeySnippet());
-            dto.setAuditRule(audit.getAuditRule());
-            dto.setCreateTime(audit.getCreateTime());
-            dto.setUpdateTime(audit.getUpdateTime());
-            return dto;
-        }).collect(Collectors.toList());
-        
-        return RestResp.ok(respDtoList);
-    }
 }

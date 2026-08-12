@@ -14,7 +14,6 @@ import com.novel.book.dto.req.BookCommentReqDto;
 import com.novel.book.dto.resp.BookChapterRespDto;
 import com.novel.book.dto.resp.BookCommentRespDto;
 import com.novel.book.dto.resp.BookContentAboutRespDto;
-import com.novel.book.feign.UserFeignManager;
 import com.novel.book.service.BookReadService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -25,12 +24,14 @@ import com.novel.common.constant.DatabaseConsts;
 import com.novel.common.constant.ErrorCodeEnum;
 import com.novel.common.resp.PageRespDto;
 import com.novel.common.resp.RestResp;
-import com.novel.user.dto.resp.UserInfoRespDto;
+import com.novel.user.contract.UserProfileSnapshot;
+import com.novel.user.feign.UserIdentityClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.util.CollectionUtils;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.time.LocalDateTime;
 import java.util.*;
@@ -46,7 +47,8 @@ public class BookReadServiceImpl implements BookReadService {
     private final BookChapterMapper bookChapterMapper;
     private final BookInfoMapper bookInfoMapper;
     private final BookCommentMapper bookCommentMapper;
-    private final UserFeignManager userFeignManager;
+    private final UserIdentityClient userIdentityClient;
+    private final JdbcTemplate jdbcTemplate;
     private final StringRedisTemplate stringRedisTemplate;
     
     // 手动注入 ObjectMapper 并注册 JavaTimeModule
@@ -338,25 +340,51 @@ public class BookReadServiceImpl implements BookReadService {
             return RestResp.ok(PageRespDto.of(reqDto.getPageNum(), reqDto.getPageSize(), 0, Collections.emptyList()));
         }
         List<Long> userIds = bookComments.stream().map(BookComment::getUserId).toList();
-        List<UserInfoRespDto> userInfos  = userFeignManager.listUserInfoByIds(userIds);
-
-        Map<Long, UserInfoRespDto> userInfoMap = userInfos.stream()
-                .collect(Collectors.toMap(UserInfoRespDto::getId, Function.identity()));
+        Map<Long, UserProfileSnapshot> userInfoMap = loadUserProfiles(userIds);
 
         List<BookCommentRespDto.CommentInfo> commentInfos = bookComments.stream()
                 .map(v -> {
-                    UserInfoRespDto userInfo = userInfoMap.get(v.getUserId());
+                    UserProfileSnapshot userInfo = userInfoMap.get(v.getUserId());
                     return BookCommentRespDto.CommentInfo.builder()
                             .id(v.getId())
                             .commentUserId(v.getUserId())
-                            .commentUser(userInfo != null ? userInfo.getNickName() : "未知用户")
-                            .commentUserPhoto(userInfo != null ? userInfo.getUserPhoto() : "")
+                            .commentUser(userInfo != null && Integer.valueOf(0).equals(userInfo.status())
+                                    ? userInfo.nickname() : "未知用户")
+                            .commentUserPhoto(userInfo != null && Integer.valueOf(0).equals(userInfo.status())
+                                    ? userInfo.photo() : "")
                             .commentContent(v.getCommentContent())
                             .commentCreateTime(v.getCreateTime())
                             .commentUpdateTime(v.getUpdateTime()).build();
                 }).toList();
 
         return RestResp.ok(PageRespDto.of(reqDto.getPageNum(), reqDto.getPageSize(), bookCommentPage.getTotal(), commentInfos));
+    }
+
+    private Map<Long, UserProfileSnapshot> loadUserProfiles(List<Long> userIds) {
+        String placeholders = String.join(",", Collections.nCopies(userIds.size(), "?"));
+        List<UserProfileSnapshot> profiles = jdbcTemplate.query("""
+                SELECT user_id,nickname,photo,status,aggregate_version
+                FROM book_user_profile_projection WHERE user_id IN (""" + placeholders + ")",
+                (rs, rowNum) -> new UserProfileSnapshot(rs.getLong(1), rs.getString(2), rs.getString(3),
+                        rs.getInt(4), rs.getLong(5)), userIds.toArray());
+        Map<Long, UserProfileSnapshot> result = profiles.stream()
+                .collect(Collectors.toMap(UserProfileSnapshot::userId, Function.identity()));
+        List<Long> missing = userIds.stream().distinct().filter(id -> !result.containsKey(id)).toList();
+        if (!missing.isEmpty()) {
+            RestResp<List<UserProfileSnapshot>> repair = userIdentityClient.batchGetProfiles(missing);
+            if (repair != null && repair.isOk() && repair.getData() != null) {
+                for (UserProfileSnapshot user : repair.getData()) {
+                    jdbcTemplate.update("""
+                            INSERT INTO book_user_profile_projection(user_id,nickname,photo,status,aggregate_version,update_time)
+                            VALUES (?,?,?,?,?,NOW())
+                            ON DUPLICATE KEY UPDATE nickname=VALUES(nickname),photo=VALUES(photo),status=VALUES(status),
+                            aggregate_version=GREATEST(aggregate_version,VALUES(aggregate_version)),update_time=NOW()
+                            """, user.userId(), user.nickname(), user.photo(), user.status(), user.version());
+                    result.put(user.userId(), user);
+                }
+            }
+        }
+        return result;
     }
 
     /**

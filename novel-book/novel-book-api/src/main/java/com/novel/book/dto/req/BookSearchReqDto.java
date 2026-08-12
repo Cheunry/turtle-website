@@ -76,8 +76,8 @@ public class BookSearchReqDto extends PageReqDto {
     private String sort;
 
     /**
-     * 搜索模式；0-普通文本搜索 1-AI混合搜索
+     * 搜索模式；0-智能检索/混合检索 1-精确检索/BM25 2-情节检索/纯向量
      */
-    @Parameter(description = "搜索模式；0-普通文本搜索 1-AI混合搜索")
+    @Parameter(description = "搜索模式；0-智能检索/混合检索 1-精确检索/BM25 2-情节检索/纯向量")
     private Integer searchMode;
 }

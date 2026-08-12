@@ -9,7 +9,7 @@
         <version>1.0.0-SNAPSHOT</version>
     </parent>
 
-    <artifactId>novel-user-api</artifactId>
+    <artifactId>novel-user-contract</artifactId>
 
 
     <dependencies>
@@ -56,11 +56,6 @@
             <version>${project.version}</version>
         </dependency>
 
-        <dependency>
-            <groupId>org.springframework.cloud</groupId>
-            <artifactId>spring-cloud-starter-openfeign</artifactId>
-            <scope>provided</scope>
-        </dependency>
     </dependencies>
 
 </project>

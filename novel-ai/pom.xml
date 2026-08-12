@@ -14,6 +14,7 @@
     <modules>
         <module>novel-ai-service</module>
         <module>novel-ai-api</module>
+        <module>novel-ai-client</module>
     </modules>
 
     <dependencyManagement>
@@ -30,19 +31,19 @@
             </dependency>
             <dependency>
                 <groupId>com.novel</groupId>
-                <artifactId>novel-ai-api</artifactId>
+                <artifactId>novel-ai-contract</artifactId>
                 <version>${project.version}</version>
             </dependency>
 
             <dependency>
                 <groupId>com.novel</groupId>
-                <artifactId>novel-book-api</artifactId>
+                <artifactId>novel-book-contract</artifactId>
                 <version>${project.version}</version>
             </dependency>
 
             <dependency>
                 <groupId>com.novel</groupId>
-                <artifactId>novel-user-api</artifactId>
+                <artifactId>novel-user-contract</artifactId>
                 <version>${project.version}</version>
             </dependency>
         </dependencies>

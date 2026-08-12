@@ -1,8 +1,8 @@
 package com.novel.ai.agent.support;
 
 import com.novel.ai.config.NovelAiAuditCategoryProperties;
-import com.novel.book.dto.req.BookAuditReqDto;
-import com.novel.book.dto.req.ChapterAuditReqDto;
+import com.novel.ai.audit.dto.BookAuditReqDto;
+import com.novel.ai.audit.dto.ChapterAuditReqDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
