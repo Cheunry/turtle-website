@@ -302,13 +302,16 @@ Lua 脚本由 Redis 单线程原子执行，三个操作不存在竞态，避免
 ```
 @Scheduled 触发定时任务
     ↓
-RENAME book_visit_buffer → book_visit_buffer:temp   → 原子重命名，避免处理期间丢新增量
-HGETALL book_visit_buffer:temp                       → 取出全部书籍访问量增量 Map
+Lua 原子轮换 book_visit_buffer → book_visit_sync:batch:{batchId}
+同时把 batchId 写入 book_visit_sync:pending
+HGETALL 唯一批次 Hash                              → 取出增量并计算数量、总量和 SHA-256
     ↓
-batchUpdateVisitCount(incrMap)                       → 一条 SQL（CASE WHEN）批量更新
+同一 MySQL 事务写入 book_visit_sync_batch 账本并分段执行 CASE WHEN 更新
     ↓
-成功删除 temp；失败则 rename 为 :retry，下轮先重试（不丢数据）
+账本已存在且 checksum 一致时跳过更新；提交成功后原子清理 Redis 批次
 ```
+
+该协议允许多个 Book 服务实例同时触发任务：Redis 租约锁负责减少重复工作，MySQL `batch_id` 主键负责最终幂等。即使发生“数据库已提交、Redis 尚未清理”后宕机，重启后也只会清理批次，不会再次累计。
 
 > 说明：ES 同步是另一个任务 `BookVisitEsSyncJob`（每小时）；项目里用 XXL-Job 的是搜索模块的**全量重建索引**任务，访问量回写用的是 Spring `@Scheduled`。
 

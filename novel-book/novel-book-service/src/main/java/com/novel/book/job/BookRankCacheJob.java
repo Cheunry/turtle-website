@@ -230,15 +230,15 @@ public class BookRankCacheJob {
     private void appendBatchToBuildRank(String buildKey, List<BookInfo> batch) {
         List<Object> hashFields = batch.stream().map(v -> String.valueOf(v.getId())).collect(Collectors.toList());
         List<Object> bufferValues = stringRedisTemplate.opsForHash().multiGet(CacheConsts.BOOK_VISIT_COUNT_HASH, hashFields);
-        List<Object> retryValues = stringRedisTemplate.opsForHash().multiGet(CacheConsts.BOOK_VISIT_COUNT_HASH + ":retry", hashFields);
 
         Set<ZSetOperations.TypedTuple<String>> tuples = new HashSet<>();
         for (int i = 0; i < batch.size(); i++) {
             BookInfo bookInfo = batch.get(i);
             long dbVisitCount = Objects.requireNonNullElse(bookInfo.getVisitCount(), 0L);
             long bufferIncrement = parseLongValue(bufferValues, i);
-            long retryIncrement = parseLongValue(retryValues, i);
-            double score = (double) (dbVisitCount + bufferIncrement + retryIncrement);
+            // 正在处理的唯一批次不能再次叠加：它可能已经提交 MySQL、只是尚未从 Redis 清理。
+            // 实时 ZSet 已包含所有访问量，mergeBuildRankToLive 使用 MAX 保留其较新分数。
+            double score = (double) (dbVisitCount + bufferIncrement);
             if (score > 0) {
                 tuples.add(new DefaultTypedTuple<>(String.valueOf(bookInfo.getId()), score));
             }

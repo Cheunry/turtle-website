@@ -1,127 +1,340 @@
 package com.novel.book.job;
+
+import com.novel.book.config.BookVisitSyncProperties;
 import com.novel.book.dao.entity.BookInfo;
-import com.novel.book.dao.mapper.BookInfoMapper;
+import com.novel.book.dao.entity.BookVisitSyncBatch;
+import com.novel.book.service.BookVisitSyncLedgerService;
+import com.novel.book.service.BookVisitSyncLedgerService.CommitResult;
 import com.novel.common.constant.CacheConsts;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ZSetOperations;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * 书籍访问量同步任务
- * 功能：将 Redis 中的访问量批量同步到数据库
- * 频率：每2分钟执行一次（优化：降低数据丢失风险）
- * 
- * 优化说明：
- * - 每2分钟执行一次，将Redis中的访问量批量更新到数据库
- * - 增加失败重试机制：同步失败时保留临时Key，下次重试，避免数据丢失
- * - ES更新已分离到独立的定时任务（BookVisitEsSyncJob），每小时批量更新一次
- * - 这样可以避免高并发时ES压力过大导致服务宕机
- */
 @Component
 @RequiredArgsConstructor
 @Slf4j
 public class BookVisitSyncJob {
 
-    private final BookInfoMapper bookInfoMapper;
+    private static final String ALERT_PREFIX = "[MONITOR_ALERT][BOOK_VISIT_SYNC]";
+    private static final DefaultRedisScript<Long> ROTATE_BATCH_SCRIPT = script(
+            "lua/rotateVisitCountBatch.lua", Long.class);
+    @SuppressWarnings("rawtypes")
+    private static final DefaultRedisScript<List> CLEANUP_BATCH_SCRIPT = script(
+            "lua/cleanupVisitCountBatch.lua", List.class);
+    private static final DefaultRedisScript<Long> RELEASE_LOCK_SCRIPT = script(
+            "lua/releaseVisitSyncLock.lua", Long.class);
+
     private final StringRedisTemplate stringRedisTemplate;
+    private final BookVisitSyncLedgerService ledgerService;
+    private final BookVisitSyncProperties properties;
+    private final BookVisitSyncLegacyKeyGuard legacyKeyGuard;
+    private final MeterRegistry meterRegistry;
 
-    /**
-     * 同步访问量到数据库
-     * 优化说明：
-     * - 每2分钟执行一次，将Redis中的访问量批量更新到数据库
-     * - 增加失败重试机制：同步失败时保留临时Key，下次重试
-     * - ES更新已分离到独立的定时任务（BookVisitEsSyncJob），每小时批量更新一次
-     */
-    @Scheduled(cron = "0 0/2 * * * ?")
-    public void syncVisitCount() {
-        String sourceKey = CacheConsts.BOOK_VISIT_COUNT_HASH;
-        String tempKey = sourceKey + ":temp";
-        String retryKey = sourceKey + ":retry";
+    private final AtomicLong pendingBatchGauge = new AtomicLong();
+    private final AtomicLong oldestPendingAgeSecondsGauge = new AtomicLong();
 
-        // 1. 先处理上次失败的重试数据（如果存在）
-        if (stringRedisTemplate.hasKey(retryKey)) {
-            log.info("检测到上次同步失败的数据，开始重试...");
-            boolean retrySuccess = processVisitCountSync(retryKey, true);
-            if (retrySuccess) {
-                log.info("重试数据同步成功");
-            } else {
-                log.warn("重试数据同步失败，将在下次任务时继续重试");
-                return; // 重试失败，不处理新数据，避免数据堆积
-            }
-        }
-
-        // 2. 处理新的访问量数据
-        if (!stringRedisTemplate.hasKey(sourceKey)) {
-            return;
-        }
-        
-        try {
-            // 原子重命名，防止处理过程中丢失新数据
-            stringRedisTemplate.rename(sourceKey, tempKey);
-        } catch (Exception e) {
-            log.warn("重命名访问量缓冲Hash失败，可能已被其他实例处理", e);
-            return;
-        }
-
-        // 3. 处理临时Key中的数据
-        processVisitCountSync(tempKey, false);
+    @PostConstruct
+    void registerMetrics() {
+        Gauge.builder("novel.book.visit.sync.pending", pendingBatchGauge, AtomicLong::get)
+                .description("Number of visit-count batches waiting for MySQL commit or Redis cleanup")
+                .register(meterRegistry);
+        Gauge.builder("novel.book.visit.sync.oldest.age.seconds", oldestPendingAgeSecondsGauge, AtomicLong::get)
+                .description("Age in seconds of the oldest pending visit-count batch")
+                .register(meterRegistry);
     }
 
-    /**
-     * 处理访问量同步
-     * @param key Redis Key（临时Key或重试Key）
-     * @param isRetry 是否为重试数据
-     * @return 是否同步成功
-     */
-    private boolean processVisitCountSync(String key, boolean isRetry) {
-        Map<Object, Object> visitMap = stringRedisTemplate.opsForHash().entries(key);
-        if (visitMap.isEmpty()) {
-            // 数据为空，删除Key
-            stringRedisTemplate.delete(key);
+    @Scheduled(cron = "${novel.book.visit-sync.cron:0 0/2 * * * ?}")
+    public void syncVisitCount() {
+        if (!properties.isEnabled()) {
+            return;
+        }
+        validateProperties();
+        legacyKeyGuard.assertNoLegacyKeys();
+
+        String lockToken = UUID.randomUUID().toString();
+        Boolean acquired = stringRedisTemplate.opsForValue().setIfAbsent(
+                CacheConsts.BOOK_VISIT_SYNC_LOCK_KEY,
+                lockToken,
+                properties.getLockTtl().toMillis(),
+                TimeUnit.MILLISECONDS);
+        if (!Boolean.TRUE.equals(acquired)) {
+            meterRegistry.counter("novel.book.visit.sync.lock.skipped").increment();
+            refreshPendingMetrics();
+            log.debug("访问量同步锁已由其他实例持有，本轮跳过");
+            return;
+        }
+
+        try {
+            if (!processPendingBatches()) {
+                return;
+            }
+            rotateAndProcessCurrentBuffer();
+        } catch (Exception e) {
+            meterRegistry.counter("novel.book.visit.sync.failures", "stage", "job").increment();
+            log.error("{} 访问量同步任务失败，Redis 批次将保留", ALERT_PREFIX, e);
+        } finally {
+            refreshPendingMetrics();
+            releaseLock(lockToken);
+        }
+    }
+
+    private boolean processPendingBatches() {
+        int limit = positive(properties.getMaxPendingBatchesPerRun(), "max-pending-batches-per-run");
+        Set<ZSetOperations.TypedTuple<String>> tuples = stringRedisTemplate.opsForZSet()
+                .rangeWithScores(CacheConsts.BOOK_VISIT_SYNC_PENDING_ZSET, 0, limit - 1L);
+        if (tuples == null || tuples.isEmpty()) {
             return true;
         }
 
-        // 组装数据
-        List<BookInfo> updateList = visitMap.entrySet().stream().map(entry -> {
-            BookInfo book = new BookInfo();
-            book.setId(Long.valueOf(entry.getKey().toString()));
-            book.setVisitCount(Long.valueOf(entry.getValue().toString()));
-            return book;
-        }).collect(Collectors.toList());
-
-        // 批量更新数据库
-        try {
-            bookInfoMapper.batchUpdateVisitCount(updateList);
-            log.info("访问量同步完成，处理书籍数量：{}，是否重试：{}", updateList.size(), isRetry);
-            
-            // 同步成功，删除临时Key
-            stringRedisTemplate.delete(key);
-            return true;
-        } catch (Exception e) {
-            log.error("批量更新访问量失败，书籍数量：{}，是否重试：{}", updateList.size(), isRetry, e);
-            
-            // 同步失败，保留数据用于重试
-            if (!isRetry) {
-                // 如果是新数据失败，重命名为重试Key
-                try {
-                    String retryKey = CacheConsts.BOOK_VISIT_COUNT_HASH + ":retry";
-                    stringRedisTemplate.rename(key, retryKey);
-                    log.warn("同步失败，数据已保存到重试Key，将在下次任务时重试");
-                } catch (Exception renameException) {
-                    log.error("重命名失败Key到重试Key失败，数据可能丢失", renameException);
-                    // 如果重命名也失败，保留原Key，下次可能会重复处理，但不会丢失数据
-                }
-            } else {
-                // 如果是重试数据失败，保留原Key，下次继续重试
-                log.warn("重试数据同步失败，保留重试Key，将在下次任务时继续重试");
+        for (ZSetOperations.TypedTuple<String> tuple : tuples) {
+            String batchId = tuple.getValue();
+            if (batchId == null || batchId.isBlank() || tuple.getScore() == null) {
+                log.error("{} pending ZSet 包含非法批次记录，停止同步", ALERT_PREFIX);
+                meterRegistry.counter("novel.book.visit.sync.failures", "stage", "pending_metadata").increment();
+                return false;
             }
+            if (!processBatch(batchId, tuple.getScore().longValue())) {
+                return false;
+            }
+        }
+
+        Long remaining = stringRedisTemplate.opsForZSet().zCard(CacheConsts.BOOK_VISIT_SYNC_PENDING_ZSET);
+        if (remaining != null && remaining > 0) {
+            log.warn("访问量待处理批次仍有 {} 个，本轮不轮换新缓冲", remaining);
             return false;
         }
+        return true;
+    }
+
+    private void rotateAndProcessCurrentBuffer() {
+        String batchId = UUID.randomUUID().toString();
+        long createdAtMillis = System.currentTimeMillis();
+        String batchKey = batchKey(batchId);
+        Long itemCount = stringRedisTemplate.execute(
+                ROTATE_BATCH_SCRIPT,
+                List.of(CacheConsts.BOOK_VISIT_COUNT_HASH, batchKey, CacheConsts.BOOK_VISIT_SYNC_PENDING_ZSET),
+                batchId,
+                String.valueOf(createdAtMillis));
+        if (itemCount == null) {
+            throw new IllegalStateException("访问量缓冲轮换脚本未返回结果");
+        }
+        if (itemCount < 0) {
+            throw new IllegalStateException("访问量批次 Key 冲突: " + batchId);
+        }
+        if (itemCount == 0) {
+            return;
+        }
+        processBatch(batchId, createdAtMillis);
+    }
+
+    private boolean processBatch(String batchId, long createdAtMillis) {
+        String batchKey = batchKey(batchId);
+        Map<Object, Object> rawBatch = stringRedisTemplate.opsForHash().entries(batchKey);
+        if (rawBatch.isEmpty()) {
+            if (ledgerService.isCommitted(batchId)) {
+                cleanupBatch(batchId, batchKey);
+                meterRegistry.counter("novel.book.visit.sync.idempotent.hits", "reason", "missing_redis_batch")
+                        .increment();
+                log.warn("批次 {} 已提交但 Redis Hash 不存在，已清理 pending 记录", batchId);
+                return true;
+            }
+            meterRegistry.counter("novel.book.visit.sync.failures", "stage", "missing_batch").increment();
+            log.error("{} pending 批次 {} 对应的 Redis Hash 不存在且无提交账本，停止同步",
+                    ALERT_PREFIX, batchId);
+            return false;
+        }
+
+        ParsedBatch parsed;
+        try {
+            parsed = parseBatch(rawBatch);
+        } catch (RuntimeException e) {
+            meterRegistry.counter("novel.book.visit.sync.failures", "stage", "invalid_payload").increment();
+            log.error("{} 批次 {} 内容非法，保留批次并停止同步", ALERT_PREFIX, batchId, e);
+            return false;
+        }
+
+        BookVisitSyncBatch ledgerBatch = new BookVisitSyncBatch(
+                batchId,
+                parsed.increments().size(),
+                parsed.totalDelta(),
+                parsed.checksum(),
+                "COMMITTED",
+                LocalDateTime.ofInstant(Instant.ofEpochMilli(createdAtMillis), ZoneId.systemDefault()),
+                LocalDateTime.now());
+        CommitResult result;
+        try {
+            result = Objects.requireNonNull(
+                    ledgerService.commit(ledgerBatch, parsed.increments()), "访问量账本事务未返回结果");
+        } catch (Exception e) {
+            meterRegistry.counter("novel.book.visit.sync.failures", "stage", "database").increment();
+            log.error("{} 批次 {} 数据库事务失败，保留 Redis 批次等待重试", ALERT_PREFIX, batchId, e);
+            return false;
+        }
+        if (result == CommitResult.METADATA_CONFLICT) {
+            meterRegistry.counter("novel.book.visit.sync.checksum.conflicts").increment();
+            log.error("{} 批次 {} 与 MySQL 账本元数据不一致，保留 Redis 批次并停止同步",
+                    ALERT_PREFIX, batchId);
+            return false;
+        }
+        if (result == CommitResult.ALREADY_COMMITTED) {
+            meterRegistry.counter("novel.book.visit.sync.idempotent.hits", "reason", "ledger_exists")
+                    .increment();
+        } else {
+            meterRegistry.counter("novel.book.visit.sync.committed").increment();
+        }
+        try {
+            cleanupBatch(batchId, batchKey);
+        } catch (Exception e) {
+            meterRegistry.counter("novel.book.visit.sync.failures", "stage", "redis_cleanup").increment();
+            log.error("{} 批次 {} 已提交 MySQL，但 Redis 清理失败；下轮将通过账本幂等清理",
+                    ALERT_PREFIX, batchId, e);
+            return false;
+        }
+        log.info("访问量批次同步完成，batchId={}，itemCount={}，totalDelta={}，result={}",
+                batchId, parsed.increments().size(), parsed.totalDelta(), result);
+        return true;
+    }
+
+    private ParsedBatch parseBatch(Map<Object, Object> rawBatch) {
+        List<BookInfo> increments = new ArrayList<>(rawBatch.size());
+        for (Map.Entry<Object, Object> entry : rawBatch.entrySet()) {
+            long bookId = parsePositiveLong(entry.getKey(), "bookId");
+            long delta = parsePositiveLong(entry.getValue(), "delta");
+            BookInfo book = new BookInfo();
+            book.setId(bookId);
+            book.setVisitCount(delta);
+            increments.add(book);
+        }
+        increments.sort(Comparator.comparing(BookInfo::getId));
+
+        long totalDelta = 0L;
+        StringBuilder canonicalPayload = new StringBuilder(increments.size() * 24);
+        for (BookInfo increment : increments) {
+            totalDelta = Math.addExact(totalDelta, increment.getVisitCount());
+            canonicalPayload.append(increment.getId()).append(':')
+                    .append(increment.getVisitCount()).append('\n');
+        }
+        return new ParsedBatch(increments, totalDelta, sha256(canonicalPayload.toString()));
+    }
+
+    private long parsePositiveLong(Object raw, String field) {
+        if (raw == null) {
+            throw new IllegalArgumentException(field + " 不能为空");
+        }
+        long value;
+        try {
+            value = Long.parseLong(raw.toString());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(field + " 不是合法整数: " + raw, e);
+        }
+        if (value <= 0) {
+            throw new IllegalArgumentException(field + " 必须为正数: " + value);
+        }
+        return value;
+    }
+
+    private String sha256(String payload) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(payload.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("JVM 不支持 SHA-256", e);
+        }
+    }
+
+    private void cleanupBatch(String batchId, String batchKey) {
+        List<?> result = stringRedisTemplate.execute(
+                CLEANUP_BATCH_SCRIPT,
+                List.of(batchKey, CacheConsts.BOOK_VISIT_SYNC_PENDING_ZSET),
+                batchId);
+        if (result == null || result.size() < 2) {
+            throw new IllegalStateException("批次清理脚本未返回完整结果: " + batchId);
+        }
+    }
+
+    private void refreshPendingMetrics() {
+        try {
+            Long count = stringRedisTemplate.opsForZSet().zCard(CacheConsts.BOOK_VISIT_SYNC_PENDING_ZSET);
+            pendingBatchGauge.set(count == null ? 0 : count);
+            Set<ZSetOperations.TypedTuple<String>> oldest = stringRedisTemplate.opsForZSet()
+                    .rangeWithScores(CacheConsts.BOOK_VISIT_SYNC_PENDING_ZSET, 0, 0);
+            long ageSeconds = 0L;
+            if (oldest != null && !oldest.isEmpty()) {
+                Double score = oldest.iterator().next().getScore();
+                if (score != null) {
+                    ageSeconds = Math.max(0L, (System.currentTimeMillis() - score.longValue()) / 1000L);
+                }
+            }
+            oldestPendingAgeSecondsGauge.set(ageSeconds);
+        } catch (Exception e) {
+            log.warn("刷新访问量 pending 指标失败", e);
+        }
+    }
+
+    private void releaseLock(String lockToken) {
+        try {
+            stringRedisTemplate.execute(
+                    RELEASE_LOCK_SCRIPT,
+                    List.of(CacheConsts.BOOK_VISIT_SYNC_LOCK_KEY),
+                    lockToken);
+        } catch (Exception e) {
+            log.warn("释放访问量同步锁失败，等待租约自动过期，token={}", lockToken, e);
+        }
+    }
+
+    private String batchKey(String batchId) {
+        return CacheConsts.BOOK_VISIT_SYNC_BATCH_HASH_PREFIX + batchId;
+    }
+
+    private void validateProperties() {
+        positive(properties.getMaxPendingBatchesPerRun(), "max-pending-batches-per-run");
+        positive(properties.getDatabaseBatchSize(), "database-batch-size");
+        if (properties.getLockTtl() == null || properties.getLockTtl().isZero()
+                || properties.getLockTtl().isNegative()) {
+            throw new IllegalStateException("novel.book.visit-sync.lock-ttl must be positive");
+        }
+    }
+
+    private int positive(int value, String propertyName) {
+        if (value <= 0) {
+            throw new IllegalStateException("novel.book.visit-sync." + propertyName + " must be positive");
+        }
+        return value;
+    }
+
+    private static <T> DefaultRedisScript<T> script(String classpath, Class<T> resultType) {
+        DefaultRedisScript<T> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource(classpath));
+        script.setResultType(resultType);
+        return script;
+    }
+
+    private record ParsedBatch(List<BookInfo> increments, long totalDelta, String checksum) {
     }
 }
