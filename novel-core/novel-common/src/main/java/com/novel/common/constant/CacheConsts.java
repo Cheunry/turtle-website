@@ -153,6 +153,18 @@ public class CacheConsts {
      */
     public static final String BOOK_VISIT_COUNT_HASH = REDIS_CACHE_PREFIX + "book_visit_buffer";
     /**
+     * 访问量同步任务的实例间租约锁。
+     */
+    public static final String BOOK_VISIT_SYNC_LOCK_KEY = REDIS_CACHE_PREFIX + "book_visit_sync:lock";
+    /**
+     * 等待落库的访问量批次，member 为 batchId，score 为批次创建时间戳。
+     */
+    public static final String BOOK_VISIT_SYNC_PENDING_ZSET = REDIS_CACHE_PREFIX + "book_visit_sync:pending";
+    /**
+     * 访问量批次 Hash Key 前缀，完整 Key 以 batchId 结尾。
+     */
+    public static final String BOOK_VISIT_SYNC_BATCH_HASH_PREFIX = REDIS_CACHE_PREFIX + "book_visit_sync:batch:";
+    /**
      * 书籍存在性布隆过滤器 Key（线上生效）
      */
     public static final String BOOK_EXIST_BLOOM_KEY = REDIS_CACHE_PREFIX + "book_exist_bloom";
