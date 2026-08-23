@@ -1,14 +1,13 @@
 # Turtle Website（微服务小说平台）
 
 这是一个基于 Spring Cloud 的微服务小说平台后端工程，包含网关、用户、书籍、搜索、AI 等核心能力。  
-文档目标是帮助自己快速回忆设计细节，同时支持面试场景下的架构讲解、技术选型说明、问题排查与优化复盘。
+文档目标是帮助自己快速回忆设计细节，包含架构讲解、技术选型说明、问题排查与优化复盘。
 
 ## 1. 项目定位
 
 - **项目类型**：微服务架构的小说平台后端
 - **核心价值**：提供用户体系、作者创作、书籍管理、搜索检索、AI审核等能力
-- **文档受众**：自己（维护/迭代）+ 面试官（架构表达）
-
+- 
 ## 2. 技术栈
 
 - **基础框架**：Java 21、Spring Boot 3.4.3、Spring Cloud 2024.0.0
@@ -52,17 +51,3 @@ turtle-website
 # 只部署前端
 ./deployment/docker/deploy.sh --frontend
 ```
-
-## 5. 文档导航
-
-- **整体架构与设计说明**：`docs/architecture.md`
-- **网关模块面试版**：`docs/gateway-module.md`
-- **用户服务模块面试版**：`docs/user-module.md`
-- **书籍服务模块面试版**：`docs/book-module.md`
-- **搜索服务模块面试版**：`docs/search-module.md`
-- **AI 服务模块面试版**：`docs/ai-module.md`
-- **本地启动与调试路径**：`docs/quick-start.md`
-- **部署与运维手册**：`docs/deployment.md`
-- **接口文档策略（初稿）**：`docs/api.md`
-- **常见问题与排查**：`docs/faq.md`
-- **版本变更记录**：`CHANGELOG.md`
